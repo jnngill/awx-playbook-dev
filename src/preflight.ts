@@ -1,0 +1,460 @@
+// "Ready to push": checks a project the way AWX will see it after the push. Shared by the VS Code
+// command, the command-line tool and the git pre-push hook. No vscode imports.
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import YAML from 'yaml';
+import { ContainerOptions, BuildInput } from './jobBuilder';
+import { ProjectSource, ProjectView, gitInfo, gitView, runJob, snapshotProject, totalChanged, workspaceView } from './core';
+import { isPlaybookText, lintText } from './lint';
+import { checkConfig, configKind } from './configCheck';
+import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolveKeyFile, validateCombination } from './credentialTypes';
+import { AWXDEV_DIR, DEFAULT_JOB_TEMPLATE, JobTemplate } from './model';
+import { SurveySpec, surveyDefaults, validateSpec } from './survey';
+
+export interface PreflightConfig {
+  source: ProjectSource;
+  syntax_check: boolean;
+  ansible_lint: 'auto' | 'on' | 'off';
+  /** Playbooks run twice against the inventory; the second run must change nothing. These runs touch real hosts. */
+  idempotence: string[];
+  exclude: string[];
+  /** Fail on warnings too (uncommitted changes, AWX compatibility warnings). */
+  strict: boolean;
+}
+
+export const DEFAULT_PREFLIGHT: PreflightConfig = { source: 'head', syntax_check: true, ansible_lint: 'auto', idempotence: [], exclude: [], strict: false };
+
+export const PREFLIGHT_TEMPLATE = `# "Ready to push" checks (AWX: Preflight, the pre-push hook and the awxdev-preflight command).
+# source: head      -> check the last commit, i.e. exactly what AWX will sync after the push (default)
+#         tracked   -> git-tracked files, including uncommitted edits
+#         workspace -> the folder as it is
+source: head
+syntax_check: true        # ansible-playbook --syntax-check of every playbook inside the execution environment
+ansible_lint: auto        # auto: run if the EE has ansible-lint | on: required, failures block | off
+# Playbooks to run twice with the job template's credentials, inventory and survey defaults.
+# The second run must report no changes. These runs DO change the hosts in the inventory.
+idempotence: []
+#  - site.yml
+exclude: []               # playbooks (project-relative paths) to skip
+strict: false             # true: warnings (e.g. uncommitted changes) also block the push
+`;
+
+export function parsePreflightConfig(text: string | undefined): { config: PreflightConfig; error?: string } {
+  if (!text?.trim()) return { config: { ...DEFAULT_PREFLIGHT } };
+  try {
+    const raw = (YAML.parse(text) ?? {}) as Partial<PreflightConfig>;
+    const c = { ...DEFAULT_PREFLIGHT, ...raw };
+    if (!['head', 'tracked', 'workspace'].includes(c.source)) throw new Error('source must be head, tracked or workspace');
+    if (!['auto', 'on', 'off'].includes(String(c.ansible_lint))) c.ansible_lint = c.ansible_lint === (true as unknown) ? 'on' : c.ansible_lint === (false as unknown) ? 'off' : 'auto';
+    c.idempotence = Array.isArray(c.idempotence) ? c.idempotence.map(String) : [];
+    c.exclude = Array.isArray(c.exclude) ? c.exclude.map(String) : [];
+    return { config: c };
+  } catch (e) {
+    return { config: { ...DEFAULT_PREFLIGHT }, error: `preflight.yml: ${(e as Error).message.split('\n')[0]}` };
+  }
+}
+
+export type CheckStatus = 'pass' | 'warn' | 'fail' | 'skip';
+
+export interface PreflightDiagnostic {
+  file: string; // project-relative
+  line: number; // 0-based
+  col: number;
+  severity: 'error' | 'warning' | 'info';
+  message: string;
+  source: string;
+}
+
+export interface CheckResult {
+  name: string;
+  status: CheckStatus;
+  summary: string;
+  details: string[];
+}
+
+export interface PreflightReport {
+  ok: boolean;
+  source: ProjectSource;
+  rev?: string;
+  playbooks: string[];
+  checks: CheckResult[];
+  diagnostics: PreflightDiagnostic[];
+}
+
+export interface PreflightEnv {
+  root: string;
+  engine?: string;
+  image: string;
+  cacheDir: string;
+  workDir: string;
+  container: Omit<ContainerOptions, 'engine'>;
+  rev?: string; // commit to check when source is head (pre-push hook passes the pushed commit)
+  eeCollections?: Set<string>;
+  hostKeyChecking: boolean;
+  userName: string;
+  /** Stored secrets for a credential, or undefined when they are not available (command line). */
+  getSecrets: (name: string) => Promise<Record<string, string> | undefined>;
+  log: (text: string) => void;
+}
+
+const NOT_PLAYBOOK_DIR = /(^|\/)(roles|collections|group_vars|host_vars|vars|defaults|meta|tasks|handlers|templates|files|molecule|tests?|\.github|\.awxdev|changelogs|\.git)\//;
+const NOT_PLAYBOOK_FILE = /(^|\/)(requirements|execution-environment|galaxy|\.ansible-lint|\.pre-commit-config|docker-compose|\.yamllint|mkdocs)\.ya?ml$/i;
+
+export async function findPlaybooks(view: ProjectView, exclude: string[] = []): Promise<string[]> {
+  const out: string[] = [];
+  for (const f of (await view.files()).sort()) {
+    if (!/\.ya?ml$/i.test(f) || NOT_PLAYBOOK_DIR.test(f) || NOT_PLAYBOOK_FILE.test(f) || exclude.includes(f)) continue;
+    const text = await view.read(f);
+    if (text && isPlaybookText(text)) out.push(f);
+  }
+  return out;
+}
+
+/** "The error appears to be in '/runner/project/site.yml': line 12, column 7" -> location. */
+export function parseSyntaxError(log: string, playbook: string): PreflightDiagnostic {
+  const loc = log.match(/The error appears to be in '\/runner\/project\/([^']+)': line (\d+), column (\d+)/);
+  const lines = log.split('\n');
+  const i = lines.findIndex(l => /^(ERROR!|\[ERROR\]:?)/.test(l.trim()));
+  let message = (i >= 0 ? lines[i] : lines.filter(l => l.trim()).slice(-1)[0] ?? 'syntax check failed').replace(/^(ERROR!|\[ERROR\]:?)\s*/, '').trim();
+  // The line after the error often names the file ("Could not find or access '...'").
+  const next = i >= 0 ? lines[i + 1]?.trim() : '';
+  if (next && !/^The error appears/.test(next)) message += `: ${next}`;
+  message = message.replace(/\/runner\/project\//g, '').replace(/ on the Ansible Controller\.?/, '');
+  if (/Could not find or access|could not be found|was not found|Unable to retrieve file contents/i.test(message)) message += ' (is it committed to git?)';
+  return {
+    file: loc ? loc[1] : playbook,
+    line: loc ? Math.max(0, Number(loc[2]) - 1) : 0,
+    col: loc ? Math.max(0, Number(loc[3]) - 1) : 0,
+    severity: 'error',
+    message,
+    source: 'awx-preflight',
+  };
+}
+
+interface CodeClimate {
+  check_name?: string;
+  description?: string;
+  severity?: string;
+  location?: { path?: string; lines?: { begin?: number | { line?: number } }; positions?: { begin?: { line?: number; column?: number } } };
+}
+
+export function parseLintJson(json: string): PreflightDiagnostic[] {
+  let items: CodeClimate[] = [];
+  try {
+    items = JSON.parse(json || '[]');
+  } catch {
+    return [];
+  }
+  return items.map(i => {
+    const begin = i.location?.lines?.begin;
+    const line = typeof begin === 'number' ? begin : begin?.line ?? i.location?.positions?.begin?.line ?? 1;
+    return {
+      file: (i.location?.path ?? '').replace(/^\/runner\/project\//, ''),
+      line: Math.max(0, line - 1),
+      col: Math.max(0, (i.location?.positions?.begin?.column ?? 1) - 1),
+      severity: 'warning' as const,
+      message: `${i.check_name ?? 'ansible-lint'}: ${i.description ?? ''}`.trim(),
+      source: 'ansible-lint',
+    };
+  });
+}
+
+function readIf(file: string): string | undefined {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function readJobTemplateFile(root: string): JobTemplate {
+  try {
+    return { ...DEFAULT_JOB_TEMPLATE, ...((YAML.parse(readIf(path.join(root, AWXDEV_DIR, 'job_template.yml')) ?? '') ?? {}) as Partial<JobTemplate>) };
+  } catch {
+    return { ...DEFAULT_JOB_TEMPLATE };
+  }
+}
+
+/** Build a job for an unattended run (idempotence): job template + credentials + survey defaults. */
+export async function prepareUnattendedJob(env: PreflightEnv, playbook: string, jobId: number, rev: string): Promise<{ input?: BuildInput; secretValues: string[]; skip?: string }> {
+  const root = env.root;
+  const jt = readJobTemplateFile(root);
+  const metas = JSON.parse(readIf(path.join(root, AWXDEV_DIR, 'credentials.json')) ?? '[]') as CredentialMeta[];
+  const chosen: CredentialMeta[] = [];
+  for (const n of jt.credentials) {
+    const m = metas.find(x => x.name === n);
+    if (!m) return { secretValues: [], skip: `credential "${n}" does not exist` };
+    chosen.push(m);
+  }
+  const combo = validateCombination(chosen);
+  if (combo.length) return { secretValues: [], skip: combo.join(' ') };
+  const injection = emptyInjection();
+  const secretValues: string[] = [];
+  for (const m of chosen) {
+    let secrets = await env.getSecrets(m.name);
+    if (secrets === undefined) {
+      // Outside VS Code the secret storage is not reachable; key files still work.
+      if (m.type === 'machine' && m.fields.ssh_key_file) secrets = {};
+      else return { secretValues: [], skip: `credential "${m.name}" keeps its secrets in VS Code; run the preflight from VS Code, or use ssh_key_file` };
+    }
+    const r = resolveKeyFile(m, secrets, f => fs.readFileSync(expandKeyPath(f, os.homedir(), root, path.join, path.isAbsolute), 'utf8'));
+    secretValues.push(...Object.values(r.secrets));
+    injectCredential(m, r.secrets, injection);
+  }
+  let extra = { ...(jt.extra_vars ?? {}) } as Record<string, unknown>;
+  if (jt.survey_enabled) {
+    const raw = readIf(path.join(root, AWXDEV_DIR, 'survey.json'));
+    const { spec, errors } = validateSpec(raw ? JSON.parse(raw) : undefined);
+    if (!spec) return { secretValues, skip: `survey: ${errors.join(' ')}` };
+    const d = surveyDefaults(spec as SurveySpec);
+    if (d.missing.length) return { secretValues, skip: `survey questions without a default: ${d.missing.join(', ')}` };
+    extra = { ...extra, ...d.vars };
+  }
+  const invRel = jt.inventory || `${AWXDEV_DIR}/inventory.yml`;
+  const invFile = path.isAbsolute(invRel) ? invRel : path.join(root, invRel);
+  const ext = path.extname(invFile).toLowerCase();
+  return {
+    secretValues,
+    input: {
+      jobId,
+      jobName: `${jt.name} (preflight)`,
+      playbook,
+      projectName: path.basename(root),
+      projectRevision: rev,
+      inventoryText: readIf(invFile) ?? 'all: {}\n',
+      inventoryFileName: ext === '.yml' || ext === '.yaml' ? 'hosts.yml' : ext === '.json' ? 'hosts.json' : 'hosts',
+      image: env.image,
+      jobType: 'run',
+      limit: jt.limit ?? '',
+      verbosity: 0,
+      forks: Number(jt.forks) || 0,
+      jobTags: jt.job_tags ?? '',
+      skipTags: jt.skip_tags ?? '',
+      diffMode: false,
+      timeout: Number(jt.timeout) || 0,
+      extraVars: extra,
+      injection,
+      credentialNames: jt.credentials,
+      userName: env.userName,
+      hostKeyChecking: env.hostKeyChecking,
+      installRequirements: true,
+      forceRequirements: false,
+      launchType: 'manual',
+    },
+  };
+}
+
+export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Promise<PreflightReport> {
+  const checks: CheckResult[] = [];
+  const diagnostics: PreflightDiagnostic[] = [];
+  const add = (c: CheckResult) => {
+    checks.push(c);
+    const icon = { pass: '\x1b[32m✔', warn: '\x1b[33m!', fail: '\x1b[31m✖', skip: '\x1b[2m–' }[c.status];
+    env.log(`${icon} ${c.name}\x1b[0m: ${c.summary}\n`);
+    for (const d of c.details.slice(0, 25)) env.log(`    ${d}\n`);
+    if (c.details.length > 25) env.log(`    … ${c.details.length - 25} more\n`);
+  };
+  const warnOrFail = (warn: boolean): CheckStatus => (warn ? (cfg.strict ? 'fail' : 'warn') : 'pass');
+
+  // 1. git: what will actually be pushed
+  const git = await gitInfo(env.root);
+  let source = cfg.source;
+  let view: ProjectView;
+  let rev: string | undefined;
+  if (!git.isRepo) {
+    if (source !== 'workspace') {
+      add({ name: 'Git', status: 'fail', summary: 'not a git repository. AWX syncs projects from git; run "git init" and commit, or set source: workspace.', details: [] });
+      return { ok: false, source, playbooks: [], checks, diagnostics };
+    }
+    add({ name: 'Git', status: warnOrFail(true), summary: 'not a git repository; AWX syncs projects from git', details: [] });
+    view = workspaceView(env.root);
+  } else {
+    if (source === 'head' && !git.head) {
+      add({ name: 'Git', status: 'fail', summary: 'no commits yet; commit the project first', details: [] });
+      return { ok: false, source, playbooks: [], checks, diagnostics };
+    }
+    view = source === 'workspace' ? workspaceView(env.root) : await gitView(env.root, source, env.rev ?? 'HEAD');
+    rev = view.rev;
+    const relevant = (f: string) => !f.split('/').includes(AWXDEV_DIR);
+    const changed = git.changed.filter(relevant);
+    const untracked = git.untracked.filter(relevant);
+    const details = [
+      ...changed.map(f => `uncommitted: ${f}${source === 'head' ? '  (not part of what is checked or pushed)' : ''}`),
+      ...untracked.map(f => `not in git: ${f}  (AWX will not have it)`),
+    ];
+    add({
+      name: 'Git',
+      status: warnOrFail(details.length > 0),
+      summary: `${source === 'head' ? `checking commit ${rev?.slice(0, 8)}` : source === 'tracked' ? 'checking git-tracked files' : 'checking the folder'}${git.branch ? ` on ${git.branch}` : ''}${details.length ? `; ${changed.length} uncommitted, ${untracked.length} untracked` : ', working tree clean'}`,
+      details,
+    });
+  }
+
+  // 2. local config files (.awxdev) - they are not pushed, but a broken one makes every other check meaningless
+  {
+    const dir = path.join(env.root, AWXDEV_DIR);
+    const names = (f: string) => {
+      try {
+        return (JSON.parse(readIf(path.join(dir, f)) ?? '[]') as { name?: string }[]).map(x => String(x?.name ?? ''));
+      } catch {
+        return [];
+      }
+    };
+    const details: string[] = [];
+    let errors = 0;
+    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+      const kind = configKind(path.join(dir, f));
+      if (!kind) continue;
+      const problems = checkConfig(kind, readIf(path.join(dir, f)) ?? '', {
+        credentialNames: names('credentials.json'),
+        notifierNames: names('notifiers.json'),
+        surveyExists: fs.existsSync(path.join(dir, 'survey.json')),
+        readKey: p => fs.readFileSync(expandKeyPath(p, os.homedir(), env.root, path.join, path.isAbsolute), 'utf8'),
+      });
+      for (const p of problems) {
+        if (p.severity === 'error') errors++;
+        details.push(`${AWXDEV_DIR}/${f}:${p.line + 1}: ${p.message}`);
+        diagnostics.push({ file: `${AWXDEV_DIR}/${f}`, line: p.line, col: p.col, severity: p.severity, message: p.message, source: 'awx-config' });
+      }
+    }
+    add({ name: 'Local AWX settings', status: errors ? 'fail' : details.length ? 'warn' : 'pass', summary: errors ? `${errors} error(s) in ${AWXDEV_DIR}` : details.length ? 'warnings' : 'ok', details });
+  }
+
+  // 3. playbooks and AWX compatibility
+  const playbooks = await findPlaybooks(view, cfg.exclude);
+  {
+    const details: string[] = [];
+    let errors = 0;
+    let warnings = 0;
+    const files = await view.files();
+    const taskFiles = files.filter(f => /(^|\/)roles\/[^/]+\/(tasks|handlers)\/[^/]+\.ya?ml$/.test(f));
+    for (const f of [...playbooks, ...taskFiles]) {
+      const text = (await view.read(f)) ?? '';
+      for (const x of lintText(text, { requireFqcn: true, eeCollections: env.eeCollections, eeImage: env.image }, taskFiles.includes(f) ? 'tasks' : 'auto')) {
+        if (x.severity === 'info') continue;
+        if (x.severity === 'error') errors++;
+        else warnings++;
+        details.push(`${f}:${x.line + 1}: ${x.code} ${x.message}`);
+        diagnostics.push({ file: f, line: x.line, col: x.col, severity: x.severity, message: `${x.code} ${x.message}`, source: 'awx-preflight' });
+      }
+    }
+    if (!playbooks.length) add({ name: 'Playbooks', status: 'warn', summary: 'no playbooks found', details: [] });
+    else
+      add({
+        name: 'AWX compatibility',
+        status: errors ? 'fail' : warnOrFail(warnings > 0),
+        summary: `${playbooks.length} playbook(s), ${taskFiles.length} role task file(s): ${errors} error(s), ${warnings} warning(s)`,
+        details,
+      });
+  }
+
+  // 4. inside the execution environment: project update + syntax-check (+ ansible-lint)
+  const needsEE = (cfg.syntax_check && playbooks.length) || cfg.idempotence.length;
+  let project: { projectDir?: string; projectTar?: string } | undefined;
+  if (needsEE && !env.engine) {
+    add({ name: 'Execution environment', status: 'fail', summary: 'no container engine (podman or docker) found', details: [] });
+  } else if (needsEE) {
+    project = await snapshotProject(env.root, view.source, path.join(env.workDir, 'snapshot'), rev ?? 'HEAD');
+  }
+  if (cfg.syntax_check && playbooks.length && env.engine && project) {
+    env.log(`\x1b[2m  … syntax-checking ${playbooks.length} playbook(s) in ${env.image}\x1b[0m\n`);
+    const jobDir = path.join(env.workDir, 'syntax');
+    fs.rmSync(jobDir, { recursive: true, force: true });
+    const invRel = readJobTemplateFile(env.root).inventory || `${AWXDEV_DIR}/inventory.yml`;
+    const inv = readIf(path.isAbsolute(invRel) ? invRel : path.join(env.root, invRel)) ?? 'all: {}\n';
+    const input: BuildInput = {
+      jobId: 0, jobName: 'preflight', playbook: playbooks[0], projectName: path.basename(env.root), projectRevision: rev ?? '', inventoryText: inv,
+      inventoryFileName: 'hosts.yml', image: env.image, jobType: 'run', limit: '', verbosity: 0, forks: 0, jobTags: '', skipTags: '', diffMode: false,
+      timeout: 0, extraVars: {}, injection: emptyInjection(), credentialNames: [], userName: env.userName, hostKeyChecking: false,
+      installRequirements: true, forceRequirements: false, launchType: 'manual',
+    };
+    let transcript = '';
+    const r = await runJob({
+      engine: env.engine,
+      input,
+      project,
+      jobDir,
+      cacheDir: env.cacheDir,
+      container: env.container,
+      secretValues: [],
+      onOutput: s => (transcript += s),
+      extraEnv: { AWXDEV_MODE: 'preflight', AWXDEV_LINT: cfg.ansible_lint },
+      extraFiles: { 'playbooks.txt': playbooks.join('\n') + '\n' },
+    });
+    const out = path.join(jobDir, 'artifacts', 'preflight');
+    if (!fs.existsSync(out)) {
+      add({ name: 'Syntax check in EE', status: 'fail', summary: `could not run (exit ${r.rc})`, details: transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').slice(-12) });
+    } else {
+      const details: string[] = [];
+      let failed = 0;
+      playbooks.forEach((pb, i) => {
+        const rc = Number(readIf(path.join(out, `syntax-${i + 1}.rc`)) ?? '1');
+        if (rc !== 0) {
+          failed++;
+          const d = parseSyntaxError(readIf(path.join(out, `syntax-${i + 1}.log`)) ?? '', pb);
+          diagnostics.push(d);
+          details.push(`${d.file}:${d.line + 1}: ${d.message}`);
+        }
+      });
+      add({ name: 'Syntax check in EE', status: failed ? 'fail' : 'pass', summary: failed ? `${failed} of ${playbooks.length} playbook(s) fail` : `${playbooks.length} playbook(s) ok in ${env.image}`, details });
+      if (cfg.ansible_lint !== 'off') {
+        if (fs.existsSync(path.join(out, 'lint.missing'))) {
+          add({ name: 'ansible-lint', status: cfg.ansible_lint === 'on' ? 'fail' : 'skip', summary: 'not available in this execution environment', details: [] });
+        } else if (fs.existsSync(path.join(out, 'lint.rc'))) {
+          const lint = parseLintJson(readIf(path.join(out, 'lint.json')) ?? '[]');
+          diagnostics.push(...lint);
+          const status: CheckStatus = lint.length ? (cfg.ansible_lint === 'on' ? 'fail' : 'warn') : 'pass';
+          add({ name: 'ansible-lint', status, summary: `${(readIf(path.join(out, 'lint.version')) ?? '').trim() || 'ansible-lint'}: ${lint.length} finding(s)`, details: lint.map(d => `${d.file}:${d.line + 1}: ${d.message}`) });
+        }
+      }
+    }
+  } else if (!cfg.syntax_check) {
+    add({ name: 'Syntax check in EE', status: 'skip', summary: 'disabled in preflight.yml', details: [] });
+  }
+
+  // 5. idempotence: run twice, the second run must change nothing
+  for (const pb of cfg.idempotence) {
+    if (!env.engine || !project) break;
+    if (!playbooks.includes(pb)) {
+      add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `${pb} is not a playbook in the ${view.source === 'head' ? 'commit' : 'project'}`, details: [] });
+      continue;
+    }
+    const results = [];
+    let skip: string | undefined;
+    for (let pass = 1; pass <= 2; pass++) {
+      const prep = await prepareUnattendedJob(env, pb, 900000 + pass, rev ?? '');
+      if (!prep.input) {
+        skip = prep.skip;
+        break;
+      }
+      env.log(`\x1b[2m  … ${pb}: run ${pass} of 2\x1b[0m\n`);
+      const jobDir = path.join(env.workDir, `idem-${pass}`);
+      fs.rmSync(jobDir, { recursive: true, force: true });
+      const r = await runJob({ engine: env.engine, input: prep.input, project, jobDir, cacheDir: env.cacheDir, container: env.container, secretValues: prep.secretValues, onOutput: () => undefined });
+      results.push(r);
+      if (r.status !== 'successful') break;
+    }
+    if (skip) add({ name: `Idempotence: ${pb}`, status: 'skip', summary: skip, details: [] });
+    else if (results[0].status !== 'successful')
+      add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10) });
+    else if (results[1].status !== 'successful') add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `second run ${results[1].status}`, details: [] });
+    else {
+      const n = totalChanged(results[1].hosts);
+      add({
+        name: `Idempotence: ${pb}`,
+        status: n ? 'fail' : 'pass',
+        summary: n ? `second run changed ${n} thing(s)` : `second run changed nothing (${Object.keys(results[1].hosts).join(', ')})`,
+        details: results[1].changedTasks.map(c => `${c.host}: ${c.task}`),
+      });
+    }
+  }
+
+  const ok = !checks.some(c => c.status === 'fail');
+  return { ok, source: view.source, rev, playbooks, checks, diagnostics };
+}
+
+export function reportSummary(r: PreflightReport): string {
+  const count = (s: CheckStatus) => r.checks.filter(c => c.status === s).length;
+  return `${r.ok ? 'READY TO PUSH' : 'NOT READY'}: ${count('pass')} passed, ${count('warn')} warning(s), ${count('fail')} failed, ${count('skip')} skipped`;
+}

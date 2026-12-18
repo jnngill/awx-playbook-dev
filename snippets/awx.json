@@ -1,0 +1,66 @@
+{
+  "AWX play": {
+    "prefix": "awx-play",
+    "description": "Play that runs cleanly on AWX / AAP (no prompts, FQCN)",
+    "body": [
+      "---",
+      "- name: ${1:Describe the play}",
+      "  hosts: ${2:all}",
+      "  gather_facts: ${3|true,false|}",
+      "  tasks:",
+      "    - name: ${4:First task}",
+      "      ansible.builtin.debug:",
+      "        msg: \"Job {{ awx_job_id | default('local') }} on {{ inventory_hostname }}\"",
+      "$0"
+    ]
+  },
+  "AWX survey variable check": {
+    "prefix": "awx-survey-assert",
+    "description": "Validate a variable that comes from a job template survey or extra_vars",
+    "body": [
+      "- name: Check survey answer ${1:var_name}",
+      "  ansible.builtin.assert:",
+      "    that:",
+      "      - ${1:var_name} is defined",
+      "      - ${1:var_name} | length > 0",
+      "    fail_msg: \"${1:var_name} must be supplied by the job template survey or extra_vars\"",
+      "$0"
+    ]
+  },
+  "AWX workflow artifact (set_stats)": {
+    "prefix": "awx-set-stats",
+    "description": "Pass data to later nodes of an AWX / AAP workflow",
+    "body": [
+      "- name: Pass ${1:key} to the next workflow node",
+      "  ansible.builtin.set_stats:",
+      "    data:",
+      "      ${1:key}: ${2:\"{{ value }}\"}",
+      "    per_host: false",
+      "$0"
+    ]
+  },
+  "AWX timed pause": {
+    "prefix": "awx-pause",
+    "description": "Pause that works in a job (interactive pauses never return in AWX / AAP)",
+    "body": [
+      "- name: Wait ${1:30} seconds",
+      "  ansible.builtin.pause:",
+      "    seconds: ${1:30}",
+      "$0"
+    ]
+  },
+  "AWX launch job template (ansible.controller)": {
+    "prefix": "awx-launch-jt",
+    "description": "Launch another job template; attach a 'Red Hat Ansible Automation Platform' credential",
+    "body": [
+      "- name: Launch ${1:job template}",
+      "  ansible.controller.job_launch:",
+      "    job_template: \"${1:job template}\"",
+      "    extra_vars:",
+      "      ${2:key}: ${3:value}",
+      "    wait: true",
+      "  register: launched",
+      "$0"
+    ]
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AWX Playbook Dev job template",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Shown as awx_job_template_name and in notifications"
+    },
+    "job_type": {
+      "enum": [
+        "run",
+        "check"
+      ]
+    },
+    "execution_environment": {
+      "type": "string",
+      "description": "EE image; empty uses the awxDev.executionEnvironment.image setting"
+    },
+    "inventory": {
+      "type": "string",
+      "description": "Inventory file path relative to the project"
+    },
+    "credentials": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notifiers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "limit": {
+      "type": "string"
+    },
+    "verbosity": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "forks": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "job_tags": {
+      "type": "string"
+    },
+    "skip_tags": {
+      "type": "string"
+    },
+    "diff_mode": {
+      "type": "boolean"
+    },
+    "timeout": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Job timeout in seconds, 0 for none"
+    },
+    "extra_vars": {
+      "type": "object"
+    },
+    "survey_enabled": {
+      "type": "boolean",
+      "description": "Ask the questions in .awxdev/survey.json at launch"
+    },
+    "project_source": {
+      "enum": [
+        "workspace",
+        "tracked",
+        "head"
+      ],
+      "description": "workspace: the folder as it is. tracked: only files in git (with uncommitted edits). head: the last commit, exactly what AWX syncs."
+    }
+  }
+}

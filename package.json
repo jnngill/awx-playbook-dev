@@ -1,0 +1,634 @@
+{
+  "name": "awx-playbook-dev",
+  "displayName": "AWX / AAP Playbook Developer",
+  "description": "Develop Ansible playbooks targeted at AWX and Ansible Automation Platform 2.7+: simple inventory, credentials and notifiers, and test runs inside a real execution environment container using ansible-runner, the same way the controller runs jobs.",
+  "version": "0.6.0",
+  "publisher": "local-dev",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Testing",
+    "Other"
+  ],
+  "keywords": [
+    "ansible",
+    "awx",
+    "aap",
+    "automation controller",
+    "execution environment"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/.awxdev/**",
+    "workspaceContains:**/*.yml",
+    "workspaceContains:**/*.yaml",
+    "onLanguage:ansible"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "awxDev",
+          "title": "AWX Playbook Dev",
+          "icon": "resources/awx.svg"
+        }
+      ]
+    },
+    "views": {
+      "awxDev": [
+        {
+          "id": "awxDev.inventory",
+          "name": "Inventory"
+        },
+        {
+          "id": "awxDev.credentials",
+          "name": "Credentials"
+        },
+        {
+          "id": "awxDev.notifiers",
+          "name": "Notifiers"
+        },
+        {
+          "id": "awxDev.jobs",
+          "name": "Jobs"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "awxDev.inventory",
+        "contents": "No AWX dev project in this workspace yet.\n[Create AWX Project](command:awxDev.newProject)\nThis adds a .awxdev folder (inventory, credentials metadata, notifiers, job template) plus collections/requirements.yml and execution-environment.yml."
+      },
+      {
+        "view": "awxDev.credentials",
+        "contents": "No credentials yet. Secrets are kept in VS Code's secret storage, never in the project.\n[Add Credential](command:awxDev.credentials.add)"
+      },
+      {
+        "view": "awxDev.notifiers",
+        "contents": "No notifiers yet.\n[Add Notifier](command:awxDev.notifiers.add)"
+      },
+      {
+        "view": "awxDev.jobs",
+        "contents": "No jobs run yet. Open a playbook and use the run button in the editor title.\n[Run Playbook](command:awxDev.runPlaybook)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "awxDev.newProject",
+        "title": "Create AWX Project",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.runPlaybook",
+        "title": "Run Playbook in Execution Environment",
+        "category": "AWX",
+        "icon": "$(play)"
+      },
+      {
+        "command": "awxDev.runPlaybookPrompt",
+        "title": "Run Playbook (Prompt on Launch)",
+        "category": "AWX",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "awxDev.preflight",
+        "title": "Preflight: Ready to Push?",
+        "category": "AWX",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "awxDev.runIdempotence",
+        "title": "Run Playbook and Verify Idempotence",
+        "category": "AWX",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "awxDev.editPreflight",
+        "title": "Configure Preflight",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.installHook",
+        "title": "Install Git Pre-push Hook (Preflight)",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.removeHook",
+        "title": "Remove Git Pre-push Hook",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.stopJob",
+        "title": "Cancel Running Job",
+        "category": "AWX",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "awxDev.configureJobTemplate",
+        "title": "Configure Job Template",
+        "category": "AWX",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "awxDev.editSurvey",
+        "title": "Edit Survey",
+        "category": "AWX",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "awxDev.selectExecutionEnvironment",
+        "title": "Select Execution Environment",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.pullExecutionEnvironment",
+        "title": "Pull Execution Environment Image",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.registryLogin",
+        "title": "Log In to Container Registry",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.refreshEeCollections",
+        "title": "Refresh Collections Available in Execution Environment",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.reinstallRequirements",
+        "title": "Reinstall Project Requirements on Next Run",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.inventory.refresh",
+        "title": "Refresh",
+        "category": "AWX Inventory",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "awxDev.inventory.openFile",
+        "title": "Open Inventory File",
+        "category": "AWX Inventory",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "awxDev.inventory.addGroup",
+        "title": "Add Group",
+        "category": "AWX Inventory",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "awxDev.inventory.addHost",
+        "title": "Add Host",
+        "category": "AWX Inventory",
+        "icon": "$(add)"
+      },
+      {
+        "command": "awxDev.inventory.setVar",
+        "title": "Set Variable",
+        "category": "AWX Inventory",
+        "icon": "$(symbol-variable)"
+      },
+      {
+        "command": "awxDev.inventory.remove",
+        "title": "Remove",
+        "category": "AWX Inventory",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "awxDev.credentials.refresh",
+        "title": "Refresh",
+        "category": "AWX Credentials",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "awxDev.credentials.add",
+        "title": "Add Credential",
+        "category": "AWX Credentials",
+        "icon": "$(add)"
+      },
+      {
+        "command": "awxDev.credentials.edit",
+        "title": "Edit Credential",
+        "category": "AWX Credentials",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "awxDev.credentials.remove",
+        "title": "Delete Credential",
+        "category": "AWX Credentials",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "awxDev.credentials.toggleAttach",
+        "title": "Attach to / Detach from Job Template",
+        "category": "AWX Credentials",
+        "icon": "$(link)"
+      },
+      {
+        "command": "awxDev.notifiers.refresh",
+        "title": "Refresh",
+        "category": "AWX Notifiers",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "awxDev.notifiers.add",
+        "title": "Add Notifier",
+        "category": "AWX Notifiers",
+        "icon": "$(add)"
+      },
+      {
+        "command": "awxDev.notifiers.edit",
+        "title": "Edit Notifier",
+        "category": "AWX Notifiers",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "awxDev.notifiers.remove",
+        "title": "Delete Notifier",
+        "category": "AWX Notifiers",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "awxDev.notifiers.test",
+        "title": "Send Test Notification",
+        "category": "AWX Notifiers",
+        "icon": "$(mail)"
+      },
+      {
+        "command": "awxDev.notifiers.toggleAttach",
+        "title": "Attach to / Detach from Job Template",
+        "category": "AWX Notifiers",
+        "icon": "$(link)"
+      },
+      {
+        "command": "awxDev.jobs.open",
+        "title": "Open Job Output",
+        "category": "AWX Jobs"
+      },
+      {
+        "command": "awxDev.jobs.openArtifacts",
+        "title": "Reveal Job Artifacts",
+        "category": "AWX Jobs",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "awxDev.jobs.relaunch",
+        "title": "Relaunch",
+        "category": "AWX Jobs",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "awxDev.jobs.clear",
+        "title": "Clear Job History",
+        "category": "AWX Jobs",
+        "icon": "$(clear-all)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "awxDev.runPlaybook",
+          "when": "resourceExtname =~ /\\.ya?ml$/ && !awxDev.jobRunning",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.runPlaybookPrompt",
+          "when": "resourceExtname =~ /\\.ya?ml$/ && !awxDev.jobRunning",
+          "group": "navigation@2"
+        },
+        {
+          "command": "awxDev.stopJob",
+          "when": "awxDev.jobRunning",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.runIdempotence",
+          "when": "resourceExtname =~ /\\.ya?ml$/ && !awxDev.jobRunning",
+          "group": "awx@3"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "awxDev.runPlaybook",
+          "when": "resourceExtname =~ /\\.ya?ml$/",
+          "group": "awx@1"
+        },
+        {
+          "command": "awxDev.runPlaybookPrompt",
+          "when": "resourceExtname =~ /\\.ya?ml$/",
+          "group": "awx@2"
+        },
+        {
+          "command": "awxDev.runIdempotence",
+          "when": "resourceExtname =~ /\\.ya?ml$/",
+          "group": "awx@3"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "awxDev.preflight",
+          "when": "view == awxDev.jobs",
+          "group": "navigation@0"
+        },
+        {
+          "command": "awxDev.inventory.addGroup",
+          "when": "view == awxDev.inventory",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.inventory.addHost",
+          "when": "view == awxDev.inventory",
+          "group": "navigation@2"
+        },
+        {
+          "command": "awxDev.inventory.openFile",
+          "when": "view == awxDev.inventory",
+          "group": "navigation@3"
+        },
+        {
+          "command": "awxDev.inventory.refresh",
+          "when": "view == awxDev.inventory",
+          "group": "navigation@4"
+        },
+        {
+          "command": "awxDev.credentials.add",
+          "when": "view == awxDev.credentials",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.credentials.refresh",
+          "when": "view == awxDev.credentials",
+          "group": "navigation@2"
+        },
+        {
+          "command": "awxDev.notifiers.add",
+          "when": "view == awxDev.notifiers",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.notifiers.refresh",
+          "when": "view == awxDev.notifiers",
+          "group": "navigation@2"
+        },
+        {
+          "command": "awxDev.configureJobTemplate",
+          "when": "view == awxDev.jobs",
+          "group": "navigation@1"
+        },
+        {
+          "command": "awxDev.editSurvey",
+          "when": "view == awxDev.jobs",
+          "group": "navigation@2"
+        },
+        {
+          "command": "awxDev.jobs.clear",
+          "when": "view == awxDev.jobs",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "awxDev.inventory.addHost",
+          "when": "view == awxDev.inventory && viewItem == group",
+          "group": "inline@1"
+        },
+        {
+          "command": "awxDev.inventory.addGroup",
+          "when": "view == awxDev.inventory && viewItem == group",
+          "group": "inline@2"
+        },
+        {
+          "command": "awxDev.inventory.setVar",
+          "when": "view == awxDev.inventory && viewItem =~ /^(group|host)$/",
+          "group": "inline@3"
+        },
+        {
+          "command": "awxDev.inventory.remove",
+          "when": "view == awxDev.inventory && viewItem =~ /^(group|host|var)$/",
+          "group": "inline@4"
+        },
+        {
+          "command": "awxDev.credentials.toggleAttach",
+          "when": "view == awxDev.credentials && viewItem =~ /^credential/",
+          "group": "inline@1"
+        },
+        {
+          "command": "awxDev.credentials.edit",
+          "when": "view == awxDev.credentials && viewItem =~ /^credential/",
+          "group": "inline@2"
+        },
+        {
+          "command": "awxDev.credentials.remove",
+          "when": "view == awxDev.credentials && viewItem =~ /^credential/",
+          "group": "inline@3"
+        },
+        {
+          "command": "awxDev.notifiers.toggleAttach",
+          "when": "view == awxDev.notifiers && viewItem =~ /^notifier/",
+          "group": "inline@1"
+        },
+        {
+          "command": "awxDev.notifiers.test",
+          "when": "view == awxDev.notifiers && viewItem =~ /^notifier/",
+          "group": "inline@2"
+        },
+        {
+          "command": "awxDev.notifiers.edit",
+          "when": "view == awxDev.notifiers && viewItem =~ /^notifier/",
+          "group": "inline@3"
+        },
+        {
+          "command": "awxDev.notifiers.remove",
+          "when": "view == awxDev.notifiers && viewItem =~ /^notifier/",
+          "group": "inline@4"
+        },
+        {
+          "command": "awxDev.jobs.relaunch",
+          "when": "view == awxDev.jobs && viewItem == job",
+          "group": "inline@1"
+        },
+        {
+          "command": "awxDev.jobs.openArtifacts",
+          "when": "view == awxDev.jobs && viewItem == job",
+          "group": "inline@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "awxDev.inventory.setVar",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.inventory.remove",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.credentials.edit",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.credentials.remove",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.credentials.toggleAttach",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.notifiers.edit",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.notifiers.remove",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.notifiers.toggleAttach",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.jobs.open",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.jobs.openArtifacts",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.jobs.relaunch",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AWX Playbook Dev",
+      "properties": {
+        "awxDev.executionEnvironment.image": {
+          "type": "string",
+          "default": "quay.io/ansible/awx-ee:latest",
+          "markdownDescription": "Execution environment image used to run playbooks. Use the same image your AWX / AAP job template uses, for example `registry.redhat.io/ansible-automation-platform-27/ee-supported-rhel9:latest` (needs `podman login registry.redhat.io`). Can be overridden per project with `execution_environment` in `.awxdev/job_template.yml`."
+        },
+        "awxDev.executionEnvironment.pull": {
+          "type": "string",
+          "enum": [
+            "missing",
+            "always",
+            "never"
+          ],
+          "default": "missing",
+          "description": "Image pull policy, like the controller's execution environment pull option."
+        },
+        "awxDev.container.engine": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "podman",
+            "docker"
+          ],
+          "default": "auto",
+          "description": "Container engine. 'auto' prefers podman (what AAP uses), then docker."
+        },
+        "awxDev.container.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Extra arguments for `podman run` / `docker run`, for example `[\"--network=host\"]` or, on Linux with rootless podman, `[\"--userns=keep-id\"]`."
+        },
+        "awxDev.container.selinuxRelabel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add the :Z option to volume mounts (needed on SELinux-enforcing Linux hosts)."
+        },
+        "awxDev.run.hostKeyChecking": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set ANSIBLE_HOST_KEY_CHECKING in the job environment. The controller's default is off."
+        },
+        "awxDev.run.installRequirements": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Install `collections/requirements.yml` and `roles/requirements.yml` before each run, like a controller project update. Results are cached until the requirements file changes."
+        },
+        "awxDev.run.keepJobs": {
+          "type": "number",
+          "default": 25,
+          "description": "How many past jobs (output and artifacts) to keep."
+        },
+        "awxDev.lint.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show AWX / AAP compatibility problems in playbooks."
+        },
+        "awxDev.lint.requireFqcn": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flag modules that are not called by fully qualified collection name."
+        }
+      }
+    },
+    "snippets": [
+      {
+        "language": "yaml",
+        "path": "./snippets/awx.json"
+      },
+      {
+        "language": "ansible",
+        "path": "./snippets/awx.json"
+      }
+    ],
+    "yamlValidation": [
+      {
+        "fileMatch": "**/.awxdev/job_template.yml",
+        "url": "./resources/job_template.schema.json"
+      },
+      {
+        "fileMatch": "**/.awxdev/preflight.yml",
+        "url": "./resources/preflight.schema.json"
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": "**/.awxdev/survey.json",
+        "url": "./resources/survey.schema.json"
+      },
+      {
+        "fileMatch": "**/.awxdev/credentials.json",
+        "url": "./resources/credentials.schema.json"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p . --noEmit && node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js",
+    "pretest": "tsc -p tsconfig.test.json",
+    "package": "npm run compile && vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.7",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/nodemailer": "^8.0.2",
+    "@types/vscode": "1.90.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jnngill/awx-playbook-dev.git"
+  },
+  "homepage": "https://github.com/jnngill/awx-playbook-dev#readme",
+  "bugs": {
+    "url": "https://github.com/jnngill/awx-playbook-dev/issues"
+  }
+}

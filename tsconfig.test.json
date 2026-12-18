@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": ".", "outDir": "out-test", "types": ["node"] },
+  "include": ["test", "src/inventoryModel.ts", "src/credentialTypes.ts", "src/jobBuilder.ts", "src/lint.ts", "src/jobTypes.ts", "src/survey.ts", "src/configCheck.ts", "src/core.ts", "src/preflight.ts", "src/model.ts"]
+}

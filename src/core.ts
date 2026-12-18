@@ -1,0 +1,300 @@
+// Headless pieces shared by the extension, preflight and the command-line tool: git snapshots of the
+// project and running one ansible-runner job in an execution environment. No vscode imports.
+import * as fs from 'fs';
+import * as path from 'path';
+import { spawn, execFile, ChildProcess } from 'child_process';
+import { BuildInput, ContainerOptions, buildContainerArgs, buildPrivateDir, maskSecrets } from './jobBuilder';
+import { HostSummary, JobStatus, summarizeStats } from './jobTypes';
+
+export type ProjectSource = 'workspace' | 'tracked' | 'head';
+
+export function execText(cmd: string, args: string[], cwd?: string, timeout = 30000): Promise<string> {
+  return new Promise((resolve, reject) =>
+    execFile(cmd, args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+      err ? reject(new Error((stderr || err.message).toString().trim())) : resolve(stdout.toString())
+    )
+  );
+}
+
+export async function detectEngineHeadless(preferred: string[] = ['podman', 'docker']): Promise<string | undefined> {
+  for (const c of preferred) {
+    try {
+      await execText(c, ['--version']);
+      return c;
+    } catch {
+      /* next */
+    }
+  }
+  return undefined;
+}
+
+// ---------------- git ----------------
+
+export interface GitInfo {
+  isRepo: boolean;
+  head?: string;
+  branch?: string;
+  /** Tracked files with changes not in HEAD (staged or not). */
+  changed: string[];
+  /** Files git would add with "git add ." (not ignored, not tracked). */
+  untracked: string[];
+}
+
+/** Parse `git status --porcelain=v1 -z` output. */
+export function parsePorcelain(out: string): { changed: string[]; untracked: string[] } {
+  const changed: string[] = [];
+  const untracked: string[] = [];
+  const parts = out.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (e.length < 4) continue;
+    const code = e.slice(0, 2);
+    const file = e.slice(3);
+    if (code === '??') untracked.push(file);
+    else if (code !== '!!') changed.push(file);
+    if (code[0] === 'R' || code[0] === 'C') i++; // rename/copy: next entry is the old path
+  }
+  return { changed, untracked };
+}
+
+export async function gitInfo(root: string): Promise<GitInfo> {
+  try {
+    const top = (await execText('git', ['rev-parse', '--show-toplevel'], root)).trim();
+    if (!top) return { isRepo: false, changed: [], untracked: [] };
+  } catch {
+    return { isRepo: false, changed: [], untracked: [] };
+  }
+  let head: string | undefined;
+  let branch: string | undefined;
+  try {
+    head = (await execText('git', ['rev-parse', 'HEAD'], root)).trim();
+  } catch {
+    /* no commits yet */
+  }
+  try {
+    branch = (await execText('git', ['rev-parse', '--abbrev-ref', 'HEAD'], root)).trim();
+  } catch {
+    /* ignore */
+  }
+  const { changed, untracked } = parsePorcelain(await execText('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], root));
+  return { isRepo: true, head, branch, changed, untracked };
+}
+
+/** Paths in git status are relative to the repository top; make them relative to the project folder. */
+export async function repoPrefix(root: string): Promise<string> {
+  return (await execText('git', ['rev-parse', '--show-prefix'], root)).trim();
+}
+
+/** Read-only view of the project as the controller would sync it. */
+export interface ProjectView {
+  source: ProjectSource;
+  rev?: string;
+  files(): Promise<string[]>; // project-relative, posix
+  read(rel: string): Promise<string | undefined>;
+}
+
+export function workspaceView(root: string): ProjectView {
+  const walk = (dir: string, out: string[]) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === '.git' || e.name === 'node_modules') continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p, out);
+      else out.push(path.relative(root, p).split(path.sep).join('/'));
+    }
+    return out;
+  };
+  return {
+    source: 'workspace',
+    files: async () => walk(root, []),
+    read: async rel => {
+      try {
+        return fs.readFileSync(path.join(root, rel), 'utf8');
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
+export async function gitView(root: string, source: 'tracked' | 'head', rev = 'HEAD'): Promise<ProjectView> {
+  const prefix = await repoPrefix(root);
+  const strip = (f: string) => (prefix && f.startsWith(prefix) ? f.slice(prefix.length) : f);
+  if (source === 'tracked') {
+    const list = (await execText('git', ['ls-files', '-z', '--', '.'], root)).split('\0').filter(Boolean);
+    return {
+      source,
+      files: async () => list.filter(f => fs.existsSync(path.join(root, f))),
+      read: async rel => {
+        try {
+          return fs.readFileSync(path.join(root, rel), 'utf8');
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  }
+  const resolved = (await execText('git', ['rev-parse', '--verify', `${rev}^{commit}`], root)).trim();
+  const list = (await execText('git', ['ls-tree', '-r', '-z', '--name-only', '--full-tree', resolved], root))
+    .split('\0')
+    .filter(Boolean)
+    .filter(f => !prefix || f.startsWith(prefix))
+    .map(strip);
+  return {
+    source,
+    rev: resolved,
+    files: async () => list,
+    read: async rel => {
+      try {
+        return await execText('git', ['show', `${resolved}:${prefix}${rel}`], root);
+      } catch {
+        return undefined;
+      }
+    },
+  };
+}
+
+/**
+ * Materialise the project for a container: the workspace folder itself, a copy of the tracked files,
+ * or a tar of a commit (extracted inside the container, so no tar is needed on the host).
+ */
+export async function snapshotProject(root: string, source: ProjectSource, workDir: string, rev = 'HEAD'): Promise<{ projectDir?: string; projectTar?: string; rev?: string }> {
+  if (source === 'workspace') return { projectDir: root };
+  fs.mkdirSync(workDir, { recursive: true });
+  const prefix = await repoPrefix(root);
+  if (source === 'tracked') {
+    const dest = path.join(workDir, 'project');
+    fs.rmSync(dest, { recursive: true, force: true });
+    for (const f of (await execText('git', ['ls-files', '-z', '--', '.'], root)).split('\0').filter(Boolean)) {
+      const from = path.join(root, f);
+      if (!fs.existsSync(from) || fs.statSync(from).isDirectory()) continue; // deleted, or a submodule
+      const to = path.join(dest, f);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to);
+    }
+    fs.mkdirSync(dest, { recursive: true });
+    return { projectDir: dest };
+  }
+  const resolved = (await execText('git', ['rev-parse', '--verify', `${rev}^{commit}`], root)).trim();
+  const tar = path.join(workDir, 'project.tar');
+  const treeish = prefix ? `${resolved}:${prefix.replace(/\/$/, '')}` : resolved;
+  await execText('git', ['archive', '--format=tar', '-o', tar, treeish], root, 120000);
+  return { projectTar: tar, rev: resolved };
+}
+
+// ---------------- running a job ----------------
+
+export interface RunnerResult {
+  status: JobStatus;
+  rc: number;
+  hosts: Record<string, HostSummary>;
+  artifacts: Record<string, unknown>;
+  /** Tasks that reported "changed", per host (for idempotence reports). */
+  changedTasks: { host: string; task: string }[];
+  transcript: string;
+}
+
+/** Read ansible-runner artifacts (status, stats, changed tasks) after a run. */
+export function readRunnerResults(outputDir: string): { runnerStatus: string; stats?: Record<string, unknown>; changedTasks: { host: string; task: string }[] } {
+  const runnerDir = path.join(outputDir, 'job');
+  let runnerStatus = '';
+  try {
+    runnerStatus = fs.readFileSync(path.join(runnerDir, 'status'), 'utf8').trim();
+  } catch {
+    /* runner never ran */
+  }
+  let stats: Record<string, unknown> | undefined;
+  const changedTasks: { host: string; task: string }[] = [];
+  try {
+    const evDir = path.join(runnerDir, 'job_events');
+    const files = fs.readdirSync(evDir).filter(f => f.endsWith('.json'));
+    files.sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
+    for (const f of files) {
+      const ev = JSON.parse(fs.readFileSync(path.join(evDir, f), 'utf8'));
+      if (ev.event === 'playbook_on_stats') stats = ev.event_data;
+      if ((ev.event === 'runner_on_ok' || ev.event === 'runner_item_on_ok') && ev.event_data?.res?.changed) {
+        const entry = { host: String(ev.event_data.host), task: String(ev.event_data.task ?? ev.event_data.task_action ?? '?') };
+        if (!changedTasks.some(c => c.host === entry.host && c.task === entry.task)) changedTasks.push(entry);
+      }
+    }
+  } catch {
+    /* no events */
+  }
+  return { runnerStatus, stats, changedTasks };
+}
+
+export interface RunJobOptions {
+  engine: string;
+  input: BuildInput;
+  project: { projectDir?: string; projectTar?: string };
+  jobDir: string; // receives private/ (deleted after the run) and artifacts/
+  cacheDir: string;
+  container: Omit<ContainerOptions, 'engine'>;
+  secretValues: string[];
+  onOutput: (masked: string) => void;
+  onSpawn?: (proc: ChildProcess, containerName: string) => void;
+  isCanceled?: () => boolean;
+  /** Extra env for entry.sh (e.g. AWXDEV_MODE=preflight) and extra private files. */
+  extraEnv?: Record<string, string>;
+  extraFiles?: Record<string, string>;
+}
+
+export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
+  const privateDir = path.join(o.jobDir, 'private');
+  const outputDir = path.join(o.jobDir, 'artifacts');
+  const collections = path.join(o.cacheDir, 'collections');
+  const roles = path.join(o.cacheDir, 'roles');
+  for (const d of [privateDir, outputDir, collections, roles]) fs.mkdirSync(d, { recursive: true });
+  const files = { ...buildPrivateDir(o.input), ...(o.extraFiles ?? {}) };
+  for (const [rel, content] of Object.entries(files)) {
+    const f = path.join(privateDir, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, content.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o600 });
+  }
+  const args = buildContainerArgs(
+    o.input,
+    { privateDir, projectDir: o.project.projectDir, projectTar: o.project.projectTar, outputDir, collectionsCache: collections, rolesCache: roles, extraEnv: o.extraEnv },
+    { engine: o.engine, ...o.container }
+  );
+  let transcript = '';
+  const write = (s: string) => {
+    const masked = maskSecrets(s, o.secretValues);
+    transcript += masked;
+    o.onOutput(masked);
+  };
+  let rc: number;
+  try {
+    const proc = spawn(o.engine, args, { windowsHide: true, env: { ...process.env } });
+    o.onSpawn?.(proc, args[args.indexOf('--name') + 1]);
+    proc.stdout.on('data', (d: Buffer) => write(d.toString('utf8')));
+    proc.stderr.on('data', (d: Buffer) => write(d.toString('utf8')));
+    rc = await new Promise<number>(resolve => {
+      proc.on('error', err => {
+        write(`\nFailed to start ${o.engine}: ${err.message}\n`);
+        resolve(-1);
+      });
+      proc.on('close', code => resolve(code ?? -1));
+    });
+  } finally {
+    // Secrets are only needed while the container runs.
+    fs.rmSync(privateDir, { recursive: true, force: true });
+  }
+  const { runnerStatus, stats, changedTasks } = readRunnerResults(outputDir);
+  let status: JobStatus;
+  if (o.isCanceled?.() || runnerStatus === 'canceled') status = 'canceled';
+  else if (runnerStatus === 'successful' && rc === 0) status = 'successful';
+  else if (runnerStatus === 'failed' || runnerStatus === 'timeout') status = 'failed';
+  else status = rc === 0 ? 'successful' : 'error';
+  return {
+    status,
+    rc,
+    hosts: summarizeStats(stats),
+    artifacts: ((stats?.artifact_data as Record<string, unknown>) ?? {}) as Record<string, unknown>,
+    changedTasks,
+    transcript,
+  };
+}
+
+/** Total "changed" across hosts. */
+export function totalChanged(hosts: Record<string, HostSummary>): number {
+  return Object.values(hosts).reduce((n, h) => n + h.changed, 0);
+}
