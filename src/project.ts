@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { inDevContainer } from './hostEnv';
 import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
@@ -131,4 +132,14 @@ export function updateJobTemplate(root: vscode.WorkspaceFolder, patch: Partial<J
   }
   for (const [k, v] of Object.entries(patch)) doc.set(k, v);
   return writeText(file, doc.toString());
+}
+
+/**
+ * The folder's address on the user's machine, also when it is open in its dev container (devcontainer.json passes
+ * the local path). Stored secrets are keyed by it, so they work in both windows.
+ */
+export function hostFolderUri(root: vscode.WorkspaceFolder): string {
+  const local = process.env.AWXDEV_HOST_FOLDER;
+  if (!inDevContainer() || !local || (vscode.workspace.workspaceFolders?.length ?? 0) !== 1) return root.uri.toString();
+  return vscode.Uri.from({ scheme: 'file', path: /^[a-zA-Z]:/.test(local) ? `/${local.replace(/\\/g, '/')}` : local }).toString();
 }

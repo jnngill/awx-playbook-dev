@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as nodemailer from 'nodemailer';
-import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, isErrorRow, readJobTemplate, readJsonChecked, updateJobTemplate, writeJson } from './project';
+import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, readJobTemplate, readJsonChecked, updateJobTemplate, writeJson } from './project';
 import { JobResult, NotifierMeta, NotifyEvent, defaultMessage, eventFor, hostTable, webhookBody } from './jobTypes';
 
 interface FieldSpec {
@@ -63,7 +63,7 @@ export class NotifierStore {
     return awxdevPath(root, 'notifiers.json');
   }
   private key(root: vscode.WorkspaceFolder, name: string) {
-    return `awxDev.notifier:${root.uri.toString()}:${name}`;
+    return `awxDev.notifier:${hostFolderUri(root)}:${name}`;
   }
   list(root: vscode.WorkspaceFolder): NotifierMeta[] {
     const { data } = readJsonChecked<NotifierMeta[]>(this.file(root), []);

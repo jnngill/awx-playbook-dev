@@ -7,6 +7,7 @@ import YAML from 'yaml';
 import { ContainerOptions, BuildInput } from './jobBuilder';
 import { ProjectSource, ProjectView, gitInfo, gitView, runJob, snapshotProject, totalChanged, workspaceView } from './core';
 import { isPlaybookText, lintText } from './lint';
+import { keyHome } from './hostEnv';
 import { checkConfig, configKind } from './configCheck';
 import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolveKeyFile, validateCombination } from './credentialTypes';
 import { AWXDEV_DIR, DEFAULT_JOB_TEMPLATE, JobTemplate } from './model';
@@ -212,7 +213,7 @@ export async function prepareUnattendedJob(env: PreflightEnv, playbook: string, 
       if (m.type === 'machine' && m.fields.ssh_key_file) secrets = {};
       else return { secretValues: [], skip: `credential "${m.name}" keeps its secrets in VS Code; run the preflight from VS Code, or use ssh_key_file` };
     }
-    const r = resolveKeyFile(m, secrets, f => fs.readFileSync(expandKeyPath(f, os.homedir(), root, path.join, path.isAbsolute), 'utf8'));
+    const r = resolveKeyFile(m, secrets, f => fs.readFileSync(expandKeyPath(f, keyHome(), root, path.join, path.isAbsolute), 'utf8'));
     secretValues.push(...Object.values(r.secrets));
     injectCredential(m, r.secrets, injection);
   }
@@ -343,7 +344,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     }
     view = source === 'workspace' ? workspaceView(env.root) : await gitView(env.root, source, env.rev ?? 'HEAD');
     rev = view.rev;
-    const relevant = (f: string) => !f.split('/').includes(AWXDEV_DIR);
+    const relevant = (f: string) => !f.split('/').some(d => d === AWXDEV_DIR || d === '.devcontainer');
     const changed = git.changed.filter(relevant);
     const untracked = git.untracked.filter(relevant);
     const details = [
@@ -377,7 +378,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
         credentialNames: names('credentials.json'),
         notifierNames: names('notifiers.json'),
         surveyExists: fs.existsSync(path.join(dir, 'survey.json')),
-        readKey: p => fs.readFileSync(expandKeyPath(p, os.homedir(), env.root, path.join, path.isAbsolute), 'utf8'),
+        readKey: p => fs.readFileSync(expandKeyPath(p, keyHome(), env.root, path.join, path.isAbsolute), 'utf8'),
       });
       for (const p of problems) {
         if (p.severity === 'error') errors++;

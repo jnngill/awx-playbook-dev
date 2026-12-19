@@ -9,8 +9,10 @@ import { PREFLIGHT_TEMPLATE, PreflightReport, parsePreflightConfig, reportSummar
 import { detectEngine, effectiveImage } from './runner';
 import { execText } from './core';
 import { saveDirtyConfig } from './watch';
+import { blockedInDevContainer } from './devContainer';
+import { inDevContainer } from './hostEnv';
+import { HOOK_MARK, hookBody, replaceHook } from './hook';
 
-const HOOK_MARK = '# awxdev-preflight (installed by the AWX Playbook Dev extension)';
 
 export class PreflightUi {
   private diags = vscode.languages.createDiagnosticCollection('awx-preflight');
@@ -44,6 +46,7 @@ export class PreflightUi {
 
   async run(): Promise<PreflightReport | undefined> {
     if (this.running) return void vscode.window.showWarningMessage('A preflight is already running.');
+    if (await blockedInDevContainer('The preflight runs every job in a new container, which the dev container cannot start.')) return;
     const root = getProjectRoot();
     if (!root) return;
     await saveDirtyConfig();
@@ -145,20 +148,8 @@ export class PreflightUi {
     return { hooks, hook: path.join(hooks, 'pre-push'), script: path.join(hooks, 'awxdev-preflight.js'), prefix };
   }
 
-  private hookBody(prefix: string, image: string) {
-    const project = prefix ? `"$(git rev-parse --show-toplevel)/${prefix}"` : '"$(git rev-parse --show-toplevel)"';
-    return [
-      HOOK_MARK,
-      '# Checks the commits being pushed in the execution environment. Skip once with: git push --no-verify',
-      'if command -v node >/dev/null 2>&1; then',
-      `  node "$(git rev-parse --git-path hooks)/awxdev-preflight.js" --hook --project ${project} --image "${image}" || exit 1`,
-      'else',
-      '  echo "awxdev preflight: node is not on PATH, skipping"',
-      'fi',
-    ].join('\n');
-  }
-
   private async installHook() {
+    if (await blockedInDevContainer('The pre-push hook needs a container engine.')) return;
     const root = getProjectRoot();
     if (!root) return;
     let p;
@@ -172,12 +163,12 @@ export class PreflightUi {
     fs.copyFileSync(path.join(this.ctx.extensionPath, 'dist', 'cli.js'), p.script);
     const existing = fs.existsSync(p.hook) ? fs.readFileSync(p.hook, 'utf8') : '';
     let content: string;
-    if (!existing) content = `#!/bin/sh\n${this.hookBody(p.prefix, image)}\n`;
-    else if (existing.includes(HOOK_MARK)) content = existing.replace(new RegExp(`${HOOK_MARK}[\\s\\S]*?\\nfi`), this.hookBody(p.prefix, image));
+    if (!existing) content = `#!/bin/sh\n${hookBody(p.prefix, image)}\n`;
+    else if (existing.includes(HOOK_MARK)) content = replaceHook(existing, hookBody(p.prefix, image));
     else {
       const go = await vscode.window.showWarningMessage('This repository already has a pre-push hook. Add the AWX preflight to the end of it?', { modal: true }, 'Add to Existing Hook');
       if (go !== 'Add to Existing Hook') return;
-      content = `${existing.trimEnd()}\n\n${this.hookBody(p.prefix, image)}\n`;
+      content = `${existing.trimEnd()}\n\n${hookBody(p.prefix, image)}\n`;
     }
     fs.writeFileSync(p.hook, content.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o755 });
     try {
@@ -200,7 +191,7 @@ export class PreflightUi {
     if (fs.existsSync(p.hook)) {
       const text = fs.readFileSync(p.hook, 'utf8');
       if (text.includes(HOOK_MARK)) {
-        const rest = text.replace(new RegExp(`\\n*${HOOK_MARK}[\\s\\S]*?\\nfi\\n?`), '\n').trim();
+        const rest = replaceHook(text, '').trim();
         if (!rest || rest === '#!/bin/sh') fs.rmSync(p.hook);
         else fs.writeFileSync(p.hook, rest + '\n', 'utf8');
       }
@@ -211,10 +202,16 @@ export class PreflightUi {
 
   /** Keep an installed hook's script in step with this version of the extension. */
   private async refreshInstalledHook() {
+    if (inDevContainer()) return;
     for (const wf of vscode.workspace.workspaceFolders ?? []) {
       try {
         const p = await this.hookPaths(wf);
-        if (fs.existsSync(p.script)) fs.copyFileSync(path.join(this.ctx.extensionPath, 'dist', 'cli.js'), p.script);
+        if (!fs.existsSync(p.script)) continue;
+        fs.copyFileSync(path.join(this.ctx.extensionPath, 'dist', 'cli.js'), p.script);
+        const text = fs.existsSync(p.hook) ? fs.readFileSync(p.hook, 'utf8') : '';
+        const image = text.match(/--hook .*--image "([^"]+)"/)?.[1];
+        const next = image ? replaceHook(text, hookBody(p.prefix, image)) : text;
+        if (next !== text) fs.writeFileSync(p.hook, next, 'utf8');
       } catch {
         /* not a git repo */
       }

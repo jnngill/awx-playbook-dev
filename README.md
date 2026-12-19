@@ -147,6 +147,27 @@ node .git/hooks/awxdev-preflight.js --project . --source head
 
 Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>`, `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
 
+## Working in a dev container
+
+You can open the project inside its execution environment with the [Dev Containers](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) extension. Dev Containers then pulls the image and manages the container.
+
+1. In a normal window, run **AWX: Set Up Dev Container**. It writes `.devcontainer/awx-ee/` with the job template's EE image and a copy of this extension. With Podman it offers to set `dev.containers.dockerPath` to `podman` and, on Windows, to turn off `dev.containers.executeInWSL`. Those settings apply to every project.
+2. Choose **Reopen in Container**. Jobs now run directly in that container.
+
+| | Normal window, preflight, pre-push hook | Dev container |
+|---|---|---|
+| Container | a new one for every job | one, kept until you rebuild it |
+| Project, requirements, credentials | fresh for every job | fresh for every job |
+| Other changes a playbook makes to `localhost` (`/tmp`, home folder, installed packages) | gone after the job | **stay until you rebuild** |
+
+So use the dev container for editing and quick runs, and the preflight to decide whether to push. The preflight and the pre-push hook don't run inside the dev container: there, the hook blocks the push and asks you to push from outside.
+
+- **SSH keys**: only the files named by `ssh_key_file` are shared, read-only, and only if written as `~/...`. After changing a key or the EE, run the setup again and rebuild.
+- **Forwarded SSH agent**: jobs don't see it, so they can only use the keys of their credentials.
+- **`localhost` in notifier URLs** means the container. Use `host.containers.internal` (Podman) or `host.docker.internal` (Docker) to reach your machine.
+- **Image**: it needs `tar` and what the VS Code server needs (glibc, libstdc++). `awx-ee` works.
+- **After updating this extension**, rebuild the container to get the new version there.
+
 ## Live updates
 
 The extension re-reads its files whenever they change: `.awxdev/*`, `collections/` and `roles/requirements.yml`, and the inventory file named in the job template. It picks up edits from the sidebar, from your editor while you type (before you save), and on disk (git checkout, other tools). Views, the EE in the status bar and the playbook checks update on their own.

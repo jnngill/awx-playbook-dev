@@ -3,7 +3,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, execFile, ChildProcess } from 'child_process';
-import { BuildInput, ContainerOptions, buildContainerArgs, buildPrivateDir, maskSecrets } from './jobBuilder';
+import { LOCAL_ENGINE, localJobEnv } from './hostEnv';
+import { BuildInput, ContainerOptions, entryEnv, buildContainerArgs, buildPrivateDir, maskSecrets } from './jobBuilder';
 import { HostSummary, JobStatus, summarizeStats } from './jobTypes';
 
 export type ProjectSource = 'workspace' | 'tracked' | 'head';
@@ -238,6 +239,27 @@ export interface RunJobOptions {
   extraFiles?: Record<string, string>;
 }
 
+/** Everything a job creates under /runner, which is also the home folder of the dev container's user. */
+const RUNNER_DIRS = ['env', 'inventory', 'project', 'cp', 'artifacts', 'requirements_collections', 'requirements_roles'];
+
+function cleanRunnerDirs() {
+  for (const d of RUNNER_DIRS) fs.rmSync(`/runner/${d}`, { recursive: true, force: true });
+}
+
+/** Stop a job started in the dev container, with everything it started. */
+export function stopLocalJob(proc: ChildProcess) {
+  const kill = (signal: NodeJS.Signals) => {
+    try {
+      process.kill(-proc.pid!, signal);
+    } catch {
+      /* already gone */
+    }
+  };
+  kill('SIGTERM');
+  const timer = setTimeout(() => kill('SIGKILL'), 5000);
+  proc.once('close', () => clearTimeout(timer));
+}
+
 export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
   const privateDir = path.join(o.jobDir, 'private');
   const outputDir = path.join(o.jobDir, 'artifacts');
@@ -249,6 +271,13 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
     const f = path.join(privateDir, rel);
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, content.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o600 });
+  }
+  const local = o.engine === LOCAL_ENGINE;
+  if (local) {
+    // The home folder outlives the job here, so anything installed into it by hand must not count.
+    const envvars = path.join(privateDir, 'env', 'envvars');
+    fs.writeFileSync(envvars, fs.readFileSync(envvars, 'utf8').replace(/:~\/\.ansible\/(collections|roles)/g, ''), { mode: 0o600 });
+    cleanRunnerDirs();
   }
   const args = buildContainerArgs(
     o.input,
@@ -263,7 +292,23 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
   };
   let rc: number;
   try {
-    const proc = spawn(o.engine, args, { windowsHide: true, env: { ...process.env } });
+    const proc = local
+      ? spawn('/bin/bash', [path.join(privateDir, 'entry.sh')], {
+          detached: true, // its own process group, so that canceling stops ansible and ssh too
+          cwd: '/runner',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...localJobEnv(process.env),
+            ...entryEnv(o.input),
+            ...(o.extraEnv ?? {}),
+            AWXDEV_PRIVATE: privateDir,
+            AWXDEV_PROJECT: o.project.projectDir ?? '/nonexistent',
+            AWXDEV_PROJECT_TAR: o.project.projectTar ?? '/nonexistent',
+            AWXDEV_OUTPUT: outputDir,
+            AWXDEV_CACHE: o.cacheDir,
+          },
+        })
+      : spawn(o.engine, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } });
     o.onSpawn?.(proc, args[args.indexOf('--name') + 1]);
     proc.stdout.on('data', (d: Buffer) => write(d.toString('utf8')));
     proc.stderr.on('data', (d: Buffer) => write(d.toString('utf8')));
@@ -277,6 +322,7 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
   } finally {
     // Secrets are only needed while the container runs.
     fs.rmSync(privateDir, { recursive: true, force: true });
+    if (local) cleanRunnerDirs();
   }
   const { runnerStatus, stats, changedTasks } = readRunnerResults(outputDir);
   let status: JobStatus;

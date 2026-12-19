@@ -9,7 +9,8 @@ import { CredentialStore } from './credentials';
 import { NotifierStore, notifyJob } from './notifiers';
 import { emptyInjection, expandKeyPath, injectCredential, resolveKeyFile, validateCombination } from './credentialTypes';
 import { BuildInput, maskSecrets } from './jobBuilder';
-import { ProjectSource, execText as coreExec, gitInfo, repoPrefix, runJob, snapshotProject } from './core';
+import { LOCAL_ENGINE, devContainerImage, inDevContainer, keyHome } from './hostEnv';
+import { ProjectSource, stopLocalJob, execText as coreExec, gitInfo, repoPrefix, runJob, snapshotProject } from './core';
 import { JobResult, hostTable, summarizeStats } from './jobTypes';
 import { JobTemplate, ensureDir, getProjectRoot, jobTemplatePath, readJobTemplate, updateJobTemplate, JOB_TEMPLATE_HEADER, DEFAULT_JOB_TEMPLATE } from './project';
 import { inventoryFile, loadInventoryDoc } from './inventory';
@@ -161,6 +162,10 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const r = this.running;
     if (!r) return;
     r.canceled = true;
+    if (r.engine === LOCAL_ENGINE) {
+      if (r.proc) stopLocalJob(r.proc);
+      return;
+    }
     try {
       await execText(r.engine, ['stop', '-t', '5', r.name], undefined, 30000);
     } catch {
@@ -250,7 +255,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     for (const m of metas) {
       let s = await this.creds.getSecrets(root, m.name);
       try {
-        const r = resolveKeyFile(m, s, f => fs.readFileSync(expandKeyPath(f, os.homedir(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8'));
+        const r = resolveKeyFile(m, s, f => fs.readFileSync(expandKeyPath(f, keyHome(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8'));
         s = r.secrets;
         if (r.keyPath) keyNotes.push(`${m.name}: SSH key from ${r.keyPath}`);
       } catch (e) {
@@ -273,11 +278,19 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const ext = path.extname(invFile).toLowerCase();
     const inventoryFileName = ext === '.yml' || ext === '.yaml' ? 'hosts.yml' : ext === '.json' ? 'hosts.json' : 'hosts';
 
-    const engine = await requireEngine();
+    const engine = inDevContainer() ? LOCAL_ENGINE : await requireEngine();
     if (!engine) return;
 
     const cfg = vscode.workspace.getConfiguration('awxDev');
-    const image = effectiveImage(root, jt);
+    const image = devContainerImage() ?? effectiveImage(root, jt);
+    if (image !== effectiveImage(root, jt)) {
+      const go = await vscode.window.showWarningMessage(
+        `The job template uses ${effectiveImage(root, jt)}, but this dev container was built from ${image}.`,
+        { modal: true, detail: 'To switch, reopen the folder locally, run "AWX: Set Up Dev Container" again and rebuild the container.' },
+        'Run in This Container'
+      );
+      if (!go) return;
+    }
     let revision = '';
     try {
       revision = (await execText('git', ['rev-parse', 'HEAD'], root.uri.fsPath)).trim();
@@ -381,14 +394,14 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const sourceLabel =
       source === 'head' ? `last commit ${project.rev?.slice(0, 8)}${git.branch ? ` (${git.branch})` : ''}` : source === 'tracked' ? 'git-tracked files (incl. uncommitted edits)' : 'workspace folder';
     write(`\x1b[1mJob #${jobId}\x1b[0m  ${jt.name}  ·  ${rel}  ·  ${input.jobType === 'check' ? 'CHECK MODE' : 'run'}${passes > 1 ? '  ·  idempotence check (2 runs)' : ''}\n`);
-    write(`Execution environment: ${image}  (via ${engine})\n`);
+    write(`Execution environment: ${image}  (${engine === LOCAL_ENGINE ? 'this dev container; changes outside the project can stay behind between jobs' : `new container via ${engine}`})\n`);
     write(`Project: ${sourceLabel}\n`);
     write(`Credentials: ${jt.credentials.join(', ') || 'none'}${input.limit ? `   Limit: ${input.limit}` : ''}\n`);
     for (const n of keyNotes) write(`  ${n}\n`);
     if (savedConfig.length) write(`Saved before running: ${savedConfig.join(', ')}\n`);
     if (git.isRepo && source !== 'head') {
-      const notInGit = git.untracked.filter(f => !f.includes('.awxdev/'));
-      const changed = git.changed.filter(f => !f.includes('.awxdev/'));
+      const notInGit = git.untracked.filter(f => !/(^|\/)\.(awxdev|devcontainer)\//.test(f));
+      const changed = git.changed.filter(f => !/(^|\/)\.(awxdev|devcontainer)\//.test(f));
       if (notInGit.length && source === 'workspace')
         write(`\x1b[33m! ${notInGit.length} file(s) are not in git, so AWX will not have them: ${notInGit.slice(0, 5).join(', ')}${notInGit.length > 5 ? ', …' : ''}\x1b[0m\n`);
       if (changed.length) write(`\x1b[33m! ${changed.length} file(s) have uncommitted changes: ${changed.slice(0, 5).join(', ')}${changed.length > 5 ? ', …' : ''}\x1b[0m\n`);

@@ -7,6 +7,7 @@ import { awxdevPath, getProjectRoot, readJobTemplate, readJson, readText, update
 import { checkConfig, configKind, ConfigKind } from './configCheck';
 import { expandKeyPath } from './credentialTypes';
 import { effectiveImage, requireEngine } from './runner';
+import { inDevContainer, keyHome, localJobEnv } from './hostEnv';
 import { spawn } from 'child_process';
 
 const SEV: Record<Severity, vscode.DiagnosticSeverity> = {
@@ -65,7 +66,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
       credentialNames: root ? names(awxdevPath(root, 'credentials.json')) : [],
       notifierNames: root ? names(awxdevPath(root, 'notifiers.json')) : [],
       surveyExists: root ? readText(awxdevPath(root, 'survey.json')) !== undefined : false,
-      readKey: root ? p => fs.readFileSync(expandKeyPath(p, os.homedir(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8') : undefined,
+      readKey: root ? p => fs.readFileSync(expandKeyPath(p, keyHome(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8') : undefined,
     });
     this.findings.delete(doc.uri.toString());
     this.collection.set(
@@ -148,7 +149,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
   async refreshEeCollections(silent = false) {
     const root = getProjectRoot();
     if (!root) return;
-    const engine = await requireEngine();
+    const engine = inDevContainer() ? 'ansible-galaxy' : await requireEngine();
     if (!engine) return;
     const image = effectiveImage(root);
     const pull = vscode.workspace.getConfiguration('awxDev').get<string>('executionEnvironment.pull', 'missing');
@@ -158,7 +159,10 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
         new Promise<void>(resolve => {
           let out = '';
           let err = '';
-          const p = spawn(engine, ['run', '--rm', `--pull=${pull}`, '--entrypoint', 'ansible-galaxy', image, 'collection', 'list', '--format', 'json'], { windowsHide: true });
+          const list = ['collection', 'list', '--format', 'json'];
+          const p = inDevContainer()
+            ? spawn(engine, list, { env: localJobEnv(process.env) })
+            : spawn(engine, ['run', '--rm', `--pull=${pull}`, '--entrypoint', 'ansible-galaxy', image, ...list], { windowsHide: true });
           p.stdout.on('data', d => (out += d));
           p.stderr.on('data', d => (err += d));
           p.on('error', e => {

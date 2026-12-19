@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CRED_TYPES, CredentialMeta, CustomEntry, FieldDef, contractHome, looksLikePrivateKey } from './credentialTypes';
-import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, isErrorRow, jobTemplatePath, readJobTemplate, readJobTemplateChecked, readJsonChecked, updateJobTemplate, writeJson } from './project';
+import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, jobTemplatePath, readJobTemplate, readJobTemplateChecked, readJsonChecked, updateJobTemplate, writeJson } from './project';
 
 /**
  * Credential metadata (name, type, non-secret fields) lives in .awxdev/credentials.json so it can be
@@ -16,7 +16,7 @@ export class CredentialStore {
     return awxdevPath(root, 'credentials.json');
   }
   private key(root: vscode.WorkspaceFolder, name: string) {
-    return `awxDev.credential:${root.uri.toString()}:${name}`;
+    return `awxDev.credential:${hostFolderUri(root)}:${name}`;
   }
 
   list(root: vscode.WorkspaceFolder): CredentialMeta[] {

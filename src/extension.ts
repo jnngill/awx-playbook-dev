@@ -11,6 +11,7 @@ import { getProjectRoot, updateJobTemplate } from './project';
 import { editSurvey } from './surveyUi';
 import { watchConfig } from './watch';
 import { PreflightUi } from './preflightUi';
+import { blockedInDevContainer, registerDevContainer } from './devContainer';
 
 export function activate(context: vscode.ExtensionContext) {
   const credStore = new CredentialStore(context.secrets);
@@ -21,6 +22,7 @@ export function activate(context: vscode.ExtensionContext) {
   const jobs = new JobManager(context, credStore, notifierStore);
   const diagnostics = new AwxDiagnostics(context);
   new PreflightUi(context, credStore);
+  registerDevContainer(context, credStore);
 
   const refreshAll = () => {
     inventory.refresh();
@@ -91,12 +93,14 @@ export function activate(context: vscode.ExtensionContext) {
       if (next === 'Read Its Collections') diagnostics.refreshEeCollections();
     }),
     vscode.commands.registerCommand('awxDev.pullExecutionEnvironment', async () => {
+      if (await blockedInDevContainer('Dev Containers manages the image here.')) return;
       const root = getProjectRoot();
       const engine = await requireEngine();
       if (!root || !engine) return;
       runInTerminal('AWX: pull EE', `${engine} pull ${effectiveImage(root)}`);
     }),
     vscode.commands.registerCommand('awxDev.registryLogin', async () => {
+      if (await blockedInDevContainer('There is no container engine in the dev container.')) return;
       const engine = await requireEngine();
       if (!engine) return;
       const root = getProjectRoot();
