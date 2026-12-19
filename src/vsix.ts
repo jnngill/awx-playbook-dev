@@ -43,7 +43,7 @@ export function zip(entries: { name: string; data: Buffer }[]): Buffer {
   return Buffer.concat([...parts, dir, end]);
 }
 
-const FILES = ['package.json', 'LICENSE.txt', 'readme.md', 'dist/extension.js', 'dist/cli.js'];
+const FILES = ['package.json', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt', 'readme.md', 'dist/extension.js', 'dist/cli.js'];
 const xml = (s: string) => s.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
 
 export function buildVsix(extensionPath: string): Buffer {
