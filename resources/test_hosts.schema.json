@@ -1,0 +1,73 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AWX Playbook Dev test hosts",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "hosts": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "Inventory hosts or groups, and the container that stands in for each",
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string",
+            "examples": [
+              "almalinux-9",
+              "almalinux-10",
+              "rockylinux-9",
+              "centos-stream-9",
+              "centos-stream-10",
+              "rhel-9",
+              "rhel-10",
+              "ubuntu-22.04",
+              "ubuntu-24.04",
+              "debian-12",
+              "debian-13"
+            ],
+            "description": "A short name, or any image reference with dnf or apt"
+          },
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "image": {
+                "type": "string",
+                "examples": [
+                  "almalinux-9",
+                  "almalinux-10",
+                  "rockylinux-9",
+                  "centos-stream-9",
+                  "centos-stream-10",
+                  "rhel-9",
+                  "rhel-10",
+                  "ubuntu-22.04",
+                  "ubuntu-24.04",
+                  "debian-12",
+                  "debian-13"
+                ],
+                "description": "A short name, or any image reference with dnf or apt"
+              },
+              "systemd": {
+                "type": "boolean",
+                "description": "false: only sshd runs, so services can't be managed"
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "More users to create; the credential's user always exists"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

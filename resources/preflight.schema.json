@@ -37,6 +37,10 @@
     },
     "strict": {
       "type": "boolean"
+    },
+    "test_hosts": {
+      "type": "boolean",
+      "description": "Do the idempotence runs on throwaway containers (.awxdev/test_hosts.yml) instead of the real hosts"
     }
   }
 }

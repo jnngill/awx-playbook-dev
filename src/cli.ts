@@ -10,6 +10,13 @@ import * as crypto from 'crypto';
 import { detectEngineHeadless, execText, ProjectSource } from './core';
 import { PreflightReport, parsePreflightConfig, reportSummary, runPreflight } from './preflight';
 import { AWXDEV_DIR } from './model';
+import { removeTestHostsNow } from './testHosts';
+
+for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const)
+  process.on(s, () => {
+    removeTestHostsNow();
+    process.exit(130);
+  });
 
 const DEFAULT_IMAGE = 'quay.io/ansible/awx-ee:latest';
 

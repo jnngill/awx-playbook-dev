@@ -87,7 +87,7 @@ export function registerTemplates(context: vscode.ExtensionContext, jobs: JobMan
     await vscode.window.showTextDocument(vscode.Uri.file(file));
   };
 
-  const run = async (t: TemplateFile | undefined, opts: { prompt?: boolean; idempotence?: boolean }) => {
+  const run = async (t: TemplateFile | undefined, opts: { prompt?: boolean; idempotence?: boolean; testHosts?: boolean }) => {
     const root = getProjectRoot();
     if (!t?.file || !root) return;
     let playbook = t.data.playbook;
@@ -104,7 +104,7 @@ export function registerTemplates(context: vscode.ExtensionContext, jobs: JobMan
       if (open) vscode.commands.executeCommand('awxDev.configureJobTemplate', t);
       return;
     }
-    await jobs.launch(uri, !!opts.prompt, undefined, { template: t.file, idempotence: opts.idempotence });
+    await jobs.launch(uri, !!opts.prompt, undefined, { template: t.file, idempotence: opts.idempotence, testHosts: opts.testHosts });
   };
 
   context.subscriptions.push(
@@ -114,6 +114,7 @@ export function registerTemplates(context: vscode.ExtensionContext, jobs: JobMan
     vscode.commands.registerCommand('awxDev.templates.run', (t?: TemplateFile) => run(t, {})),
     vscode.commands.registerCommand('awxDev.templates.runPrompt', (t?: TemplateFile) => run(t, { prompt: true })),
     vscode.commands.registerCommand('awxDev.templates.runIdempotence', (t?: TemplateFile) => run(t, { idempotence: true })),
+    vscode.commands.registerCommand('awxDev.templates.runOnTestHosts', (t?: TemplateFile) => run(t, { testHosts: true })),
     vscode.commands.registerCommand('awxDev.templates.remove', async (t?: TemplateFile) => {
       const root = getProjectRoot();
       if (!t?.file || !root) return;

@@ -3,6 +3,7 @@ import YAML from 'yaml';
 import { CRED_TYPES, looksLikePrivateKey } from './credentialTypes';
 import { validateSpec } from './survey';
 import { normalizePlaybook } from './templates';
+import { TEST_HOSTS_FILE, parseTestHosts } from './testHosts';
 
 export interface ConfigProblem {
   severity: 'error' | 'warning';
@@ -19,13 +20,15 @@ export interface ConfigContext {
   surveyExists: boolean;
   /** Does a project-relative file exist? Without it only the default survey is checked. */
   exists?: (rel: string) => boolean;
+  /** Hosts and groups of the project's inventories, when they can be listed. */
+  inventoryNames?: string[];
   /** Names of the project's other job templates. */
   otherTemplateNames?: string[];
   /** Read an ssh_key_file path (expanded by the caller); throws when it cannot be read. */
   readKey?: (p: string) => string;
 }
 
-export type ConfigKind = 'job_template' | 'credentials' | 'notifiers' | 'survey' | 'inventory' | 'preflight';
+export type ConfigKind = 'job_template' | 'credentials' | 'notifiers' | 'survey' | 'inventory' | 'preflight' | 'test_hosts';
 
 export function configKind(fileName: string): ConfigKind | undefined {
   const n = fileName.replace(/\\/g, '/');
@@ -38,6 +41,7 @@ export function configKind(fileName: string): ConfigKind | undefined {
   if (base === 'survey.json') return 'survey';
   if (/^inventory\.ya?ml$/.test(base)) return 'inventory';
   if (/^preflight\.ya?ml$/.test(base)) return 'preflight';
+  if (base === 'test_hosts.yml') return 'test_hosts';
   return undefined;
 }
 
@@ -84,6 +88,17 @@ export function checkConfig(kind: ConfigKind, text: string, ctx: ConfigContext):
   const out: ConfigProblem[] = [];
   if (!text.trim()) return out;
 
+  if (kind === 'test_hosts') {
+    const { hosts, error } = parseTestHosts(text);
+    if (error) {
+      const name = error.match(/^test_hosts\.yml: ([^\s:]+): /)?.[1];
+      return [{ severity: 'error', message: error.replace(/^test_hosts\.yml: /, ''), ...find(text, name ? `${name}:` : 'hosts:') }];
+    }
+    for (const name of Object.keys(hosts))
+      if (ctx.inventoryNames && !ctx.inventoryNames.includes(name)) out.push({ severity: 'warning', message: `No host or group "${name}" in the inventory.`, ...find(text, name, text.indexOf('\nhosts:')) });
+    return out;
+  }
+
   if (kind === 'preflight') {
     const doc = YAML.parseDocument(text, { prettyErrors: false });
     for (const err of doc.errors) {
@@ -94,7 +109,9 @@ export function checkConfig(kind: ConfigKind, text: string, ctx: ConfigContext):
     const c = (doc.toJS() ?? {}) as Record<string, unknown>;
     if (c.source !== undefined && !['head', 'tracked', 'workspace'].includes(String(c.source))) out.push({ severity: 'error', message: 'source must be head, tracked or workspace.', ...find(text, 'source:') });
     if (c.idempotence !== undefined && c.idempotence !== null && !Array.isArray(c.idempotence)) out.push({ severity: 'error', message: 'idempotence must be a list of playbooks.', ...find(text, 'idempotence:') });
-    if (Array.isArray(c.idempotence) && c.idempotence.length)
+    if (c.test_hosts !== undefined && typeof c.test_hosts !== 'boolean') out.push({ severity: 'error', message: 'test_hosts must be true or false.', ...find(text, 'test_hosts:') });
+    if (c.test_hosts === true && ctx.exists && !ctx.exists(TEST_HOSTS_FILE)) out.push({ severity: 'error', message: `test_hosts is true but ${TEST_HOSTS_FILE} does not exist (run "AWX: Configure Test Hosts").`, ...find(text, 'test_hosts:') });
+    if (Array.isArray(c.idempotence) && c.idempotence.length && c.test_hosts !== true)
       out.push({ severity: 'warning', message: `The idempotence check runs ${c.idempotence.join(', ')} twice against the inventory: it changes those hosts.`, ...find(text, 'idempotence:') });
     return out;
   }
@@ -128,6 +145,8 @@ export function checkConfig(kind: ConfigKind, text: string, ctx: ConfigContext):
     const survey = String(jt.survey ?? '');
     if (jt.survey_enabled === true && !(survey ? !ctx.exists || ctx.exists(survey) : ctx.surveyExists))
       out.push({ severity: 'warning', message: `survey_enabled is true but ${survey || '.awxdev/survey.json'} does not exist (run "AWX: Edit Survey").`, ...find(text, survey ? 'survey:' : 'survey_enabled:') });
+    if (jt.test_hosts !== undefined && typeof jt.test_hosts !== 'boolean') out.push({ severity: 'error', message: 'test_hosts must be true or false.', ...find(text, 'test_hosts:') });
+    if (jt.test_hosts === true && ctx.exists && !ctx.exists(TEST_HOSTS_FILE)) out.push({ severity: 'error', message: `test_hosts is true but ${TEST_HOSTS_FILE} does not exist (run "AWX: Configure Test Hosts").`, ...find(text, 'test_hosts:') });
     if (jt.playbook) {
       const pb = normalizePlaybook(jt.playbook);
       if (!inProject(pb)) out.push({ severity: 'error', message: 'playbook must be a path inside the project.', ...find(text, 'playbook:') });

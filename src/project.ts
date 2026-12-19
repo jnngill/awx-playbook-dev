@@ -129,7 +129,7 @@ export async function pickTemplate(root: vscode.WorkspaceFolder, placeHolder: st
 
 export function describeTemplate(t: TemplateFile): string {
   const d = t.data;
-  return [d.playbook || 'any other playbook', d.job_type === 'check' ? 'check' : '', d.limit ? `limit ${d.limit}` : ''].filter(Boolean).join(' · ');
+  return [d.playbook || 'any other playbook', d.job_type === 'check' ? 'check' : '', d.limit ? `limit ${d.limit}` : '', d.test_hosts === true ? 'test hosts' : ''].filter(Boolean).join(' · ');
 }
 
 /** Update fields of a job template while keeping the user's comments and layout. */

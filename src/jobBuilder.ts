@@ -139,6 +139,7 @@ e() { printf '\\033[31m%s\\033[0m\\n' "$*"; }
 mkdir -p /runner/env /runner/inventory /runner/project /runner/cp || { e "Cannot write to /runner in this image"; exit 2; }
 cp -a "$P/env/." /runner/env/ && chmod 600 /runner/env/* 2>/dev/null
 cp -a "$P/inventory/." /runner/inventory/
+[ ! -f "$P/ssh-guard.sh" ] || { cp "$P/ssh-guard.sh" /runner/awxdev-ssh && chmod 755 /runner/awxdev-ssh; } || exit 2
 # The controller runs jobs on a copy of the project; do the same so the workspace is never modified.
 if [ -f "$SRC_TAR" ]; then
   # A git commit, exactly as the controller's project sync would get it.

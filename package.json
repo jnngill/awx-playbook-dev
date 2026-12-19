@@ -2,7 +2,7 @@
   "name": "awx-playbook-dev",
   "displayName": "AWX / AAP Playbook Developer",
   "description": "Develop Ansible playbooks targeted at AWX and Ansible Automation Platform 2.7+: simple inventory, credentials and notifiers, and test runs inside a real execution environment container using ansible-runner, the same way the controller runs jobs.",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "publisher": "local-dev",
   "license": "MIT",
   "engines": {
@@ -108,6 +108,21 @@
         "title": "Run Playbook and Verify Idempotence",
         "category": "AWX",
         "icon": "$(sync)"
+      },
+      {
+        "command": "awxDev.runOnTestHosts",
+        "title": "Run Playbook on Test Hosts",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.testHosts.edit",
+        "title": "Configure Test Hosts",
+        "category": "AWX"
+      },
+      {
+        "command": "awxDev.testHosts.rebuild",
+        "title": "Delete Test Host Images (Rebuild on Next Use)",
+        "category": "AWX"
       },
       {
         "command": "awxDev.editPreflight",
@@ -322,6 +337,11 @@
         "icon": "$(sync)"
       },
       {
+        "command": "awxDev.templates.runOnTestHosts",
+        "title": "Run Job Template on Test Hosts",
+        "category": "AWX"
+      },
+      {
         "command": "awxDev.templates.duplicate",
         "title": "Duplicate Job Template",
         "category": "AWX",
@@ -332,6 +352,12 @@
         "title": "Delete Job Template",
         "category": "AWX",
         "icon": "$(trash)"
+      },
+      {
+        "command": "awxDev.testHosts.choose",
+        "title": "Choose Test Host Image",
+        "category": "AWX",
+        "icon": "$(beaker)"
       }
     ],
     "menus": {
@@ -355,6 +381,11 @@
           "command": "awxDev.runIdempotence",
           "when": "resourceExtname =~ /\\.ya?ml$/ && !awxDev.jobRunning",
           "group": "awx@3"
+        },
+        {
+          "command": "awxDev.runOnTestHosts",
+          "when": "resourceExtname =~ /\\.ya?ml$/ && !awxDev.jobRunning",
+          "group": "awx@4"
         }
       ],
       "explorer/context": [
@@ -372,6 +403,11 @@
           "command": "awxDev.runIdempotence",
           "when": "resourceExtname =~ /\\.ya?ml$/",
           "group": "awx@3"
+        },
+        {
+          "command": "awxDev.runOnTestHosts",
+          "when": "resourceExtname =~ /\\.ya?ml$/",
+          "group": "awx@4"
         }
       ],
       "view/title": [
@@ -536,6 +572,16 @@
           "command": "awxDev.templates.remove",
           "when": "view == awxDev.templates && viewItem == template",
           "group": "3_delete@1"
+        },
+        {
+          "command": "awxDev.testHosts.choose",
+          "when": "view == awxDev.inventory && viewItem =~ /^(group|host)$/",
+          "group": "1_test@1"
+        },
+        {
+          "command": "awxDev.templates.runOnTestHosts",
+          "when": "view == awxDev.templates && viewItem == template && !awxDev.jobRunning",
+          "group": "1_run@4"
         }
       ],
       "commandPalette": [
@@ -601,6 +647,14 @@
         },
         {
           "command": "awxDev.templates.remove",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.testHosts.choose",
+          "when": "false"
+        },
+        {
+          "command": "awxDev.templates.runOnTestHosts",
           "when": "false"
         }
       ]
@@ -695,6 +749,10 @@
       {
         "fileMatch": "**/.awxdev/job_templates/*.{yml,yaml}",
         "url": "./resources/job_template.schema.json"
+      },
+      {
+        "fileMatch": "**/.awxdev/test_hosts.yml",
+        "url": "./resources/test_hosts.schema.json"
       }
     ],
     "jsonValidation": [
@@ -715,7 +773,7 @@
   "scripts": {
     "compile": "tsc -p . --noEmit && node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js",
+    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js out-test/test/testHosts.test.js",
     "pretest": "tsc -p tsconfig.test.json",
     "package": "npm run compile && vsce package --no-dependencies"
   },

@@ -82,6 +82,10 @@
         "head"
       ],
       "description": "workspace: the folder as it is. tracked: only files in git (with uncommitted edits). head: the last commit, exactly what AWX syncs."
+    },
+    "test_hosts": {
+      "type": "boolean",
+      "description": "Run against throwaway containers (.awxdev/test_hosts.yml) instead of the real hosts"
     }
   }
 }

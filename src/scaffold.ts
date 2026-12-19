@@ -73,6 +73,7 @@ dependencies:
 - job_template.yml: job type, EE image, attached credentials and notifiers, limit, extra vars
 - job_templates/*.yml: more job templates; each can name the playbook it runs
 - survey.json, surveys/*.json: survey questions
+- test_hosts.yml: containers that stand in for inventory hosts in test runs
 - credentials.json / notifiers.json: names and non-secret fields only. Secrets are in VS Code secret storage.
 
 It is safe to commit this folder.

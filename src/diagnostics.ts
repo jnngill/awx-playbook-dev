@@ -9,6 +9,7 @@ import { expandKeyPath } from './credentialTypes';
 import { templatesFor } from './templates';
 import { effectiveImage, requireEngine } from './runner';
 import { inDevContainer, keyHome, localJobEnv } from './hostEnv';
+import { inventoryNames } from './testHostsUi';
 import { spawn } from 'child_process';
 
 const SEV: Record<Severity, vscode.DiagnosticSeverity> = {
@@ -67,6 +68,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     const problems = checkConfig(kind, doc.getText(), {
       credentialNames: root ? names(awxdevPath(root, 'credentials.json')) : [],
       notifierNames: root ? names(awxdevPath(root, 'notifiers.json')) : [],
+      inventoryNames: root && kind === 'test_hosts' ? inventoryNames(root) : undefined,
       exists: root ? rel => fs.existsSync(path.join(root.uri.fsPath, rel)) : undefined,
       otherTemplateNames: root && kind === 'job_template' ? jobTemplates(root).filter(t => path.join(root.uri.fsPath, t.file) !== doc.uri.fsPath).map(t => t.data.name) : undefined,
       surveyExists: root ? readText(awxdevPath(root, 'survey.json')) !== undefined : false,

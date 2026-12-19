@@ -13,6 +13,8 @@ import { registerTemplates } from './templatesView';
 import { editSurvey } from './surveyUi';
 import { watchConfig } from './watch';
 import { PreflightUi } from './preflightUi';
+import { registerTestHosts } from './testHostsUi';
+import { removeTestHostsNow } from './testHosts';
 import { blockedInDevContainer, registerDevContainer } from './devContainer';
 
 export function activate(context: vscode.ExtensionContext) {
@@ -26,6 +28,7 @@ export function activate(context: vscode.ExtensionContext) {
   const diagnostics = new AwxDiagnostics(context);
   new PreflightUi(context, credStore);
   registerDevContainer(context, credStore);
+  registerTestHosts(context);
 
   const refreshAll = () => {
     inventory.refresh();
@@ -55,6 +58,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('awxDev.runPlaybook', (uri?: vscode.Uri) => jobs.launch(uri, false)),
     vscode.commands.registerCommand('awxDev.runPlaybookPrompt', (uri?: vscode.Uri) => jobs.launch(uri, true)),
     vscode.commands.registerCommand('awxDev.runIdempotence', (uri?: vscode.Uri) => jobs.launch(uri, false, undefined, { idempotence: true })),
+    vscode.commands.registerCommand('awxDev.runOnTestHosts', (uri?: vscode.Uri) => jobs.launch(uri, false, undefined, { testHosts: true })),
     vscode.commands.registerCommand('awxDev.stopJob', () => jobs.cancel()),
     vscode.commands.registerCommand('awxDev.configureJobTemplate', async (t?: TemplateFile) => {
       const root = getProjectRoot();
@@ -171,4 +175,6 @@ function watchForUpdate(context: vscode.ExtensionContext) {
   context.subscriptions.push({ dispose: () => clearInterval(timer) });
 }
 
-export function deactivate() {}
+export function deactivate() {
+  removeTestHostsNow();
+}

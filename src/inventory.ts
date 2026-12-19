@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
 import * as M from './inventoryModel';
+import { testHostLabel } from './testHostsUi';
 import { JobTemplate, getProjectRoot, jobTemplates, ensureDir, readText, writeText } from './project';
 
 /** Inventory file of a job template; without one, of the project's first template (the one the sidebar edits). */
@@ -37,13 +38,14 @@ export class InventoryProvider implements vscode.TreeDataProvider<M.InvNode> {
       const item = new vscode.TreeItem(n.name, n.name === 'all' ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
       item.iconPath = new vscode.ThemeIcon('folder-library');
       item.contextValue = 'group';
-      item.description = n.name === 'all' ? this.error ?? '' : '';
+      item.description = n.name === 'all' ? this.error ?? this.testHost('all') : this.testHost(n.name);
       return item;
     }
     if (n.kind === 'host') {
       const item = new vscode.TreeItem(n.name, vscode.TreeItemCollapsibleState.Collapsed);
       item.iconPath = new vscode.ThemeIcon('server');
       item.contextValue = 'host';
+      item.description = this.testHost(n.name);
       return item;
     }
     const item = new vscode.TreeItem(n.name, vscode.TreeItemCollapsibleState.None);
@@ -55,6 +57,12 @@ export class InventoryProvider implements vscode.TreeDataProvider<M.InvNode> {
       item.tooltip = 'Looks like a secret. Prefer a credential (sidebar) or a vaulted value over plain inventory vars.';
     }
     return item;
+  }
+
+  private testHost(name: string): string {
+    const root = getProjectRoot();
+    const image = root && testHostLabel(root, name);
+    return image ? `test host: ${image}` : '';
   }
 
   getChildren(n?: M.InvNode): M.InvNode[] {

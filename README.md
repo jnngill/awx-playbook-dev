@@ -76,6 +76,41 @@ idempotence:
   - Deploy staging
 ```
 
+## Throwaway test hosts
+
+Run a playbook against new containers that stand in for your inventory's hosts and are deleted afterwards. The playbook, inventory, groups and job template stay as they are, and the real hosts don't have to be reachable.
+
+1. Run **AWX: Configure Test Hosts**. It creates `.awxdev/test_hosts.yml` with the hosts of your inventory. You can also right-click a host or group in the Inventory view and pick **Choose Test Host Image**.
+
+   ```yaml
+   hosts:
+     web: almalinux-9            # a group: one container for each of its hosts
+     db1:
+       image: ubuntu-24.04
+       users: [app]              # more users to create
+   ```
+
+2. Run **AWX: Run Playbook on Test Hosts** (editor "…" menu), or right-click a job template. Set `test_hosts: true` in a job template to always use them, or in `.awxdev/preflight.yml` for the preflight's idempotence runs.
+
+**Images**: `almalinux-9`, `almalinux-10`, `rockylinux-9`, `centos-stream-9`, `centos-stream-10`, `rhel-9` and `rhel-10` (Red Hat's public UBI), `ubuntu-22.04`, `ubuntu-24.04`, `debian-12`, `debian-13`, or any image reference with `dnf` or `apt`. The first run adds systemd, sshd, sudo and Python to it and keeps the result. **AWX: Delete Test Host Images** makes the next run build it again with current packages.
+
+**What is the same as with real hosts**: the job logs in over SSH as the user of the machine credential, or the inventory's `ansible_user`. systemd runs, so services can be installed, started and enabled. Inventory names and `ansible_host` names lead to the containers, also from one test host to another.
+
+**What keeps real hosts out**:
+
+- Hosts without a test host are left out of the run, and the output names them.
+- SSH to any other address is refused, also through `delegate_to`, `add_host` or `host_vars`.
+- The machine credential's key and passwords are not used. Each run makes its own key.
+
+This covers SSH only. Tasks on `localhost` or with another connection type still do what they say, with the job's real cloud, vault and custom credentials.
+
+**What a pass does not tell you**:
+
+- whether the real credential works. `sudo` never asks for a password on a test host.
+- anything about the kernel, SELinux, firewalls, disks, mounts or reboots. Containers share the kernel of the machine they run on.
+
+Other limits: at most 10 test hosts per run, the inventory must be YAML or JSON that lists its hosts, and it doesn't work inside the dev container. If VS Code or a preflight is killed, the next run on test hosts deletes what was left. With Docker, systemd needs privileged containers; `systemd: false` avoids that (services can't be managed then). Docker has not been tested.
+
 ## Surveys
 
 **AWX: Edit Survey** (also the checklist icon in the Jobs view) creates `.awxdev/survey.json` and sets `survey_enabled: true` in the job template. The file uses the controller's **survey_spec** format, so the same JSON can go to the AWX / AAP API or the `survey_spec` option of the `ansible.controller.job_template` module:
@@ -158,7 +193,7 @@ The goal: a playbook that passes here runs the first time in AWX / AAP.
 2. **Local AWX settings**: problems in `.awxdev`.
 3. **AWX compatibility** of every playbook and role task file.
 4. **Syntax check in the EE**: after the project update (requirements), `ansible-playbook --syntax-check` for every playbook inside the execution environment, so missing roles, collections, modules and files are caught. `ansible-lint` runs too if the EE has it.
-5. **Idempotence** for the playbooks listed under `idempotence:`. Each runs twice with the job template's credentials, inventory and survey defaults, and the second run must change nothing. **These runs change the hosts in the inventory.**
+5. **Idempotence** for the playbooks listed under `idempotence:`. Each runs twice with the job template's credentials, inventory and survey defaults, and the second run must change nothing. **These runs change the hosts in the inventory**, unless `test_hosts: true` runs them on [throwaway test hosts](#throwaway-test-hosts).
 6. **Playbooks run**: lists every playbook as run, syntax only, failed or excluded.
 
 The result is **READY TO PUSH** only if every playbook really ran. If nothing failed but some playbooks were only syntax-checked, or a run was skipped (missing credentials, no matching host), it is **CHECKS PASSED, NOT FULLY TESTED**. That doesn't block a push unless `strict: true`.
@@ -174,7 +209,7 @@ The same checks run anywhere, for example in CI:
 node .git/hooks/awxdev-preflight.js --project . --source head
 ```
 
-Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>` (for everything, whatever the job templates say), `--default-image <EE>` (for templates that name none), `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
+Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>` (for everything, whatever the job templates say), `--default-image <EE>` (for templates that name none), `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip. With `test_hosts: true`, machine credentials need no secrets at all.
 
 ## Working in a dev container
 

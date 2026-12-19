@@ -12,7 +12,7 @@ import { BuildInput, maskSecrets } from './jobBuilder';
 import { LOCAL_ENGINE, devContainerImage, inDevContainer, keyHome } from './hostEnv';
 import { ProjectSource, stopLocalJob, execText as coreExec, gitInfo, repoPrefix, runJob, snapshotProject } from './core';
 import { JobResult, hostTable, summarizeStats } from './jobTypes';
-import { JobTemplate, currentTemplate, ensureDir, getProjectRoot, jobTemplates, pickTemplate, JOB_TEMPLATE_HEADER, DEFAULT_JOB_TEMPLATE } from './project';
+import { JobTemplate, currentTemplate, awxdevPath, ensureDir, getProjectRoot, jobTemplates, readText, pickTemplate, JOB_TEMPLATE_HEADER, DEFAULT_JOB_TEMPLATE } from './project';
 import { TemplateFile, templatesFor } from './templates';
 import { inventoryFile, loadInventoryDoc } from './inventory';
 import { allGroups, allHosts } from './inventoryModel';
@@ -20,6 +20,8 @@ import { isPlaybookText } from './lint';
 import { loadSurvey, promptSurvey } from './surveyUi';
 import { saveDirtyConfig } from './watch';
 import { SurveySpec, redactAnswers } from './survey';
+import { blockedInDevContainer } from './devContainer';
+import { TEST_HOSTS_FILE, TestHostPlan, TestHostSession, startTestHosts, testHostPlan, useTestHosts, usersFor, withoutSecrets } from './testHosts';
 
 export interface JobRecord extends JobResult {
   root: string;
@@ -27,6 +29,8 @@ export interface JobRecord extends JobResult {
   overrides: Partial<JobTemplate>;
   /** Template file; jobs from before 0.8 have none and used the default. */
   template?: string;
+  /** Ran against throwaway test hosts; a relaunch does the same. */
+  testHosts?: boolean;
 }
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -154,7 +158,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const dur = j.finished ? ` · ${Math.round((Date.parse(j.finished) - Date.parse(j.started)) / 1000)}s` : '';
     const root = getProjectRoot();
     const several = !!root && jobTemplates(root).length > 1;
-    item.description = `${several ? `${j.name} · ` : ''}${j.status}${j.jobType === 'check' ? ' (check)' : ''}${dur}`;
+    item.description = `${several ? `${j.name} · ` : ''}${j.status}${j.jobType === 'check' ? ' (check)' : ''}${j.testHosts ? ' · test hosts' : ''}${dur}`;
     item.tooltip = new vscode.MarkdownString(
       `**Job #${j.id}** ${j.status}\n\n- Job template: ${j.name}\n- Playbook: \`${j.playbook}\`\n- EE: \`${j.image}\`\n- Started: ${new Date(j.started).toLocaleString()}\n- Credentials: ${j.credentials.join(', ') || 'none'}${j.limit ? `\n- Limit: \`${j.limit}\`` : ''}\n\n\`\`\`\n${hostTable(j)}\n\`\`\``
     );
@@ -183,7 +187,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
   }
 
   // ---- launch ----
-  async launch(resource?: vscode.Uri, prompt = false, relaunch?: JobRecord, opts: { idempotence?: boolean; template?: string } = {}) {
+  async launch(resource?: vscode.Uri, prompt = false, relaunch?: JobRecord, opts: { idempotence?: boolean; template?: string; testHosts?: boolean } = {}) {
     if (this.running) {
       vscode.window.showWarningMessage('A job is already running. Cancel it first.');
       return;
@@ -228,6 +232,8 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
       overrides = o;
     }
     jt = { ...jt, ...overrides };
+    const onTestHosts = relaunch?.testHosts ?? (opts.testHosts || jt.test_hosts === true);
+    if (onTestHosts && (await blockedInDevContainer('Test hosts are new containers, which the dev container cannot start.'))) return;
 
     // Survey: asked at every launch, answers become extra vars and win over the template's extra_vars.
     let survey: SurveySpec | undefined;
@@ -265,6 +271,10 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const secretValues: string[] = [...surveyPasswords];
     const keyNotes: string[] = [];
     for (const m of metas) {
+      if (onTestHosts && m.type === 'machine') {
+        injectCredential(withoutSecrets(m), {}, injection); // the user name only; the key is made for the run
+        continue;
+      }
       let s = await this.creds.getSecrets(root, m.name);
       try {
         const r = resolveKeyFile(m, s, f => fs.readFileSync(expandKeyPath(f, keyHome(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8'));
@@ -289,6 +299,16 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     }
     const ext = path.extname(invFile).toLowerCase();
     const inventoryFileName = ext === '.yml' || ext === '.yaml' ? 'hosts.yml' : ext === '.json' ? 'hosts.json' : 'hosts';
+
+    let plan: TestHostPlan | undefined;
+    if (onTestHosts) {
+      plan = testHostPlan(readText(awxdevPath(root, 'test_hosts.yml')), inventoryText, inventoryFileName);
+      if (plan.error) {
+        const pick = await vscode.window.showErrorMessage(`Cannot run on test hosts: ${plan.error}.`, 'Configure Test Hosts');
+        if (pick) vscode.commands.executeCommand('awxDev.testHosts.edit');
+        return;
+      }
+    }
 
     const engine = inDevContainer() ? LOCAL_ENGINE : await requireEngine();
     if (!engine) return;
@@ -411,6 +431,11 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     write(`Project: ${sourceLabel}\n`);
     write(`Credentials: ${jt.credentials.join(', ') || 'none'}${input.limit ? `   Limit: ${input.limit}` : ''}\n`);
     for (const n of keyNotes) write(`  ${n}\n`);
+    if (plan) {
+      write(`\x1b[1mTest hosts:\x1b[0m ${plan.standIns.map(s => `${s.name} (${s.image})`).join(', ') || 'none'}; real hosts are not touched over SSH\n`);
+      if (plan.leftOut.length) write(`\x1b[33m! Left out, no test host in ${TEST_HOSTS_FILE}: ${plan.leftOut.slice(0, 10).join(', ')}${plan.leftOut.length > 10 ? ', …' : ''}\x1b[0m\n`);
+      if (plan.standIns.length && !metas.some(m => m.type === 'machine')) write(`\x1b[33m! No machine credential is attached: AWX could not log in to these hosts\x1b[0m\n`);
+    }
     if (savedConfig.length) write(`Saved before running: ${savedConfig.join(', ')}\n`);
     if (git.isRepo && source !== 'head') {
       const notInGit = git.untracked.filter(f => !/(^|\/)\.(awxdev|devcontainer)\//.test(f));
@@ -426,9 +451,40 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     this.status.tooltip = 'Click to cancel the running job';
     this.status.command = 'awxDev.stopJob';
 
+    let session: TestHostSession | undefined;
+    if (plan) {
+      this.running = { proc: undefined, engine, name: '', canceled: false };
+      this.status.text = '$(sync~spin) Starting test hosts';
+      try {
+        session = await startTestHosts({
+          engine,
+          plan,
+          users: usersFor(input, text),
+          pull: container.pull,
+          onOutput: write,
+          onSpawn: proc => {
+            if (this.running) this.running.proc = proc;
+          },
+          isCanceled: () => !!this.running?.canceled,
+        });
+      } catch (e) {
+        const message = (e as Error).message;
+        write(message === 'canceled' ? '\n== Canceled\n' : `\n\x1b[31mCould not start the test hosts:\x1b[0m ${message}\n`);
+        if (message !== 'canceled') vscode.window.showErrorMessage(`Could not start the test hosts: ${message.split('\n')[0]}`, 'Show Output').then(p => p && term.show());
+        vscode.commands.executeCommand('setContext', 'awxDev.jobRunning', false);
+        return;
+      } finally {
+        this.running = undefined;
+        if (!session) this.showIdleStatus();
+      }
+      for (const h of session.hosts) write(`Test host ${h.name}: ${h.image} at ${h.address}\n`);
+      write('\n');
+    }
+
     let first: JobRecord | undefined;
     let last: JobRecord | undefined;
     let secondChanged: { host: string; task: string }[] = [];
+    try {
     for (let pass = 1; pass <= passes; pass++) {
       const id = pass === 1 ? jobId : this.ctx.globalState.get<number>('awxDev.nextJobId', jobId + 1);
       if (pass > 1) {
@@ -436,6 +492,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
         write(`\n\x1b[1m== Second run (job #${id}): it should change nothing\x1b[0m\n`);
       }
       const passInput: BuildInput = { ...input, jobId: id, forceRequirements: pass === 1 && input.forceRequirements };
+      const onTest = session && useTestHosts(passInput, session, container.extraArgs);
       const jobDir = path.join(storage, 'jobs', rootKey(root), String(id));
       const record: JobRecord = {
         id,
@@ -457,6 +514,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
         playbookFsPath: playbookUri.fsPath,
         overrides,
         template: template.file,
+        testHosts: onTestHosts,
       };
       await this.saveRecord(root, record);
       this.status.text = `$(sync~spin) AWX job #${id}`;
@@ -466,11 +524,12 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
       this.running = { proc: undefined, engine, name: '', canceled: false };
       const result = await runJob({
         engine,
-        input: passInput,
+        input: onTest?.input ?? passInput,
         project,
         jobDir,
         cacheDir,
-        container,
+        container: onTest ? { ...container, extraArgs: onTest.extraArgs } : container,
+        extraFiles: onTest?.extraFiles,
         secretValues,
         onOutput: raw,
         onSpawn: (proc, name) => {
@@ -497,6 +556,13 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
       last = record;
       if (pass === 2) secondChanged = result.changedTasks;
       if (record.status !== 'successful') break;
+    }
+    } finally {
+      this.running = undefined;
+      if (session?.hosts.length) {
+        await session.remove();
+        write('Test hosts deleted.\n');
+      }
     }
     vscode.commands.executeCommand('setContext', 'awxDev.jobRunning', false);
     this.showIdleStatus();

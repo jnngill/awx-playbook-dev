@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import YAML from 'yaml';
 import { ContainerOptions, BuildInput } from './jobBuilder';
-import { ProjectSource, ProjectView, gitInfo, gitView, runJob, snapshotProject, totalChanged, workspaceView } from './core';
+import { ProjectSource, ProjectView, RunnerResult, gitInfo, gitView, runJob, snapshotProject, totalChanged, workspaceView } from './core';
 import { isPlaybookText, lintText } from './lint';
 import { keyHome } from './hostEnv';
 import { checkConfig, configKind } from './configCheck';
@@ -13,6 +13,7 @@ import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolv
 import { AWXDEV_DIR } from './model';
 import { DEFAULT_INVENTORY_FILE, DEFAULT_SURVEY_FILE, TEMPLATES_DIR, SURVEYS_DIR, TemplateFile, loadTemplates, resolveRun, templatesFor } from './templates';
 import { SurveySpec, surveyDefaults, validateSpec } from './survey';
+import { TEST_HOSTS_FILE, TestHostSession, startTestHosts, testHostPlan, useTestHosts, usersFor, withoutSecrets, namesOf } from './testHosts';
 
 export interface PreflightConfig {
   source: ProjectSource;
@@ -23,9 +24,11 @@ export interface PreflightConfig {
   exclude: string[];
   /** Fail on warnings too (uncommitted changes, AWX compatibility warnings). */
   strict: boolean;
+  /** Do those runs on the throwaway hosts of .awxdev/test_hosts.yml, whatever the job templates say. */
+  test_hosts: boolean;
 }
 
-export const DEFAULT_PREFLIGHT: PreflightConfig = { source: 'head', syntax_check: true, ansible_lint: 'auto', idempotence: [], exclude: [], strict: false };
+export const DEFAULT_PREFLIGHT: PreflightConfig = { source: 'head', syntax_check: true, ansible_lint: 'auto', idempotence: [], exclude: [], strict: false, test_hosts: false };
 
 export const PREFLIGHT_TEMPLATE = `# "Ready to push" checks (AWX: Preflight, the pre-push hook and the awxdev-preflight command).
 # source: head      -> check the last commit, i.e. exactly what AWX will sync after the push (default)
@@ -36,10 +39,12 @@ syntax_check: true        # ansible-playbook --syntax-check of every playbook in
 ansible_lint: auto        # auto: run if the EE has ansible-lint | on: required, failures block | off
 # Playbooks or job templates to run twice with the template's credentials, inventory and survey defaults.
 # If a playbook has several job templates, list the ones to run by name.
-# The second run must report no changes. These runs DO change the hosts in the inventory.
+# The second run must report no changes. These runs DO change the hosts in the inventory,
+# unless test_hosts is true.
 # Playbooks not listed here are only syntax-checked, and the result says so.
 idempotence: []
 #  - site.yml              # a playbook, or the name of a job template
+test_hosts: false         # true: run them on new containers instead of the real hosts (.awxdev/test_hosts.yml)
 exclude: []               # playbooks (project-relative paths) to skip
 strict: false             # true: warnings (uncommitted changes, playbooks that were not run) also block the push
 `;
@@ -52,6 +57,7 @@ export function parsePreflightConfig(text: string | undefined): { config: Prefli
     if (!['head', 'tracked', 'workspace'].includes(c.source)) throw new Error('source must be head, tracked or workspace');
     if (!['auto', 'on', 'off'].includes(String(c.ansible_lint))) c.ansible_lint = c.ansible_lint === (true as unknown) ? 'on' : c.ansible_lint === (false as unknown) ? 'off' : 'auto';
     c.idempotence = Array.isArray(c.idempotence) ? c.idempotence.map(String) : [];
+    if (typeof c.test_hosts !== 'boolean') throw new Error('test_hosts must be true or false');
     c.exclude = Array.isArray(c.exclude) ? c.exclude.map(String) : [];
     return { config: c };
   } catch (e) {
@@ -201,7 +207,7 @@ function inventoryPath(root: string, t?: TemplateFile) {
 }
 
 /** Build a job for an unattended run (idempotence): job template + credentials + survey defaults. */
-export async function prepareUnattendedJob(env: PreflightEnv, template: TemplateFile, playbook: string, jobId: number, rev: string): Promise<{ input?: BuildInput; secretValues: string[]; skip?: string }> {
+export async function prepareUnattendedJob(env: PreflightEnv, template: TemplateFile, playbook: string, jobId: number, rev: string, testHosts = false): Promise<{ input?: BuildInput; hasMachine?: boolean; secretValues: string[]; skip?: string }> {
   const root = env.root;
   const jt = template.data;
   if (jt.job_type === 'check') return { secretValues: [], skip: `"${jt.name}" is a check-mode template (job_type: check), which never changes anything` };
@@ -217,6 +223,10 @@ export async function prepareUnattendedJob(env: PreflightEnv, template: Template
   const injection = emptyInjection();
   const secretValues: string[] = [];
   for (const m of chosen) {
+    if (testHosts && m.type === 'machine') {
+      injectCredential(withoutSecrets(m), {}, injection); // the user name only; the key is made for the run
+      continue;
+    }
     let secrets = await env.getSecrets(m.name);
     if (secrets === undefined) {
       // Outside VS Code the secret storage is not reachable; key files still work.
@@ -240,6 +250,7 @@ export async function prepareUnattendedJob(env: PreflightEnv, template: Template
   const ext = path.extname(invFile).toLowerCase();
   return {
     secretValues,
+    hasMachine: chosen.some(m => m.type === 'machine'),
     input: {
       jobId,
       jobName: jt.name,
@@ -331,7 +342,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     if (c.details.length > 25) env.log(`    … ${c.details.length - 25} more\n`);
   };
   const syntax = new Map<string, boolean>(); // playbook -> syntax check passed
-  const runs = new Map<string, { ok: boolean; names?: string[]; note?: string }>(); // playbooks that were really run
+  const runs = new Map<string, { ok: boolean; names?: string[]; note?: string; testHosts?: string[] }>(); // playbooks that were really run
   const notRun = new Map<string, string>(); // asked for in idempotence:, but could not run
   const warnOrFail = (warn: boolean): CheckStatus => (warn ? (cfg.strict ? 'fail' : 'warn') : 'pass');
 
@@ -391,9 +402,11 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
         credentialNames: names('credentials.json'),
         notifierNames: names('notifiers.json'),
         surveyExists: fs.existsSync(path.join(dir, 'survey.json')),
+        inventoryNames: namesOf(templates.map(t => inventoryPath(env.root, t)), readIf),
         exists: rel => fs.existsSync(path.join(env.root, rel)),
         otherTemplateNames: templates.filter(t => t.file !== `${AWXDEV_DIR}/${f}`).map(t => t.data.name),
-        readKey: p => fs.readFileSync(expandKeyPath(p, keyHome(), env.root, path.join, path.isAbsolute), 'utf8'),
+        // Test hosts never get the real key, so a machine without it (CI) can still run them.
+        readKey: cfg.test_hosts ? undefined : p => fs.readFileSync(expandKeyPath(p, keyHome(), env.root, path.join, path.isAbsolute), 'utf8'),
       });
       for (const p of problems) {
         if (p.severity === 'error') errors++;
@@ -530,40 +543,73 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       add({ name: `Idempotence: ${pb}`, status: 'skip', summary: target.skip!, details: [] });
       continue;
     }
-    const results = [];
+    const results: RunnerResult[] = [];
     let skip: string | undefined;
+    let failed: string | undefined;
+    let session: TestHostSession | undefined;
+    const onTestHosts = cfg.test_hosts || template.data.test_hosts === true;
+    const notes: string[] = [];
+    try {
     for (let pass = 1; pass <= 2; pass++) {
-      const prep = await prepareUnattendedJob(env, template, pb, 900000 + pass, rev ?? '');
+      const prep = await prepareUnattendedJob(env, template, pb, 900000 + pass, rev ?? '', onTestHosts);
       if (!prep.input) {
         skip = prep.skip;
         break;
       }
+      if (onTestHosts && !session) {
+        const plan = testHostPlan(readIf(path.join(env.root, TEST_HOSTS_FILE)), prep.input.inventoryText, prep.input.inventoryFileName);
+        failed = plan.error;
+        if (failed) break;
+        if (plan.leftOut.length) notes.push(`no test host for ${plan.leftOut.join(', ')}; left out of the run`);
+        if (plan.standIns.length) {
+          env.log(`\x1b[2m  … ${title}: starting test hosts ${plan.standIns.map(s => `${s.name} (${s.image})`).join(', ')}\x1b[0m\n`);
+          if (!prep.hasMachine) notes.push('no machine credential is attached: AWX could not log in to these hosts');
+        }
+        try {
+          session = await startTestHosts({ engine: env.engine, plan, users: usersFor(prep.input, (await view.read(pb)) ?? ''), pull: env.container.pull, quiet: true, onOutput: s => env.log(`\x1b[2m  … ${s}\x1b[0m`) });
+        } catch (e) {
+          failed = `could not start the test hosts: ${(e as Error).message}`;
+          break;
+        }
+      }
+      const onTest = session && useTestHosts(prep.input, session, env.container.extraArgs);
       env.log(`\x1b[2m  … ${title}: run ${pass} of 2\x1b[0m\n`);
       const jobDir = path.join(env.workDir, `idem-${pass}`);
       fs.rmSync(jobDir, { recursive: true, force: true });
-      const r = await runJob({ engine: env.engine, input: prep.input, project, jobDir, cacheDir: env.cacheDir, container: env.container, secretValues: prep.secretValues, onOutput: () => undefined });
+      const r = await runJob({ engine: env.engine, input: onTest?.input ?? prep.input, project, jobDir, cacheDir: env.cacheDir, container: onTest ? { ...env.container, extraArgs: onTest.extraArgs } : env.container, extraFiles: onTest?.extraFiles, secretValues: prep.secretValues, onOutput: () => undefined });
       results.push(r);
       if (r.status !== 'successful') break;
     }
-    if (!skip && results.every(r => r.status === 'successful') && !Object.keys(results[0].hosts).length) skip = 'no host in the inventory matched, so no task ran';
+    } finally {
+      await session?.remove();
+    }
+    if (failed) {
+      notRun.set(pb, failed);
+      add({ name: `Idempotence: ${title}`, status: 'fail', summary: failed, details: [] });
+      continue;
+    }
+    if (!skip && results.every(r => r.status === 'successful') && !Object.keys(results[0].hosts).length) skip = notes.length ? `no task ran: ${notes.join('; ')}` : 'no host in the inventory matched, so no task ran';
+    // A run that only used localhost is not a test on test hosts, even if some were started.
+    const tested = !!session?.hosts.some(h => results.some(r => h.name in r.hosts));
     if (skip) notRun.set(pb, skip);
     else if (!Object.keys(results[0].hosts).length) notRun.set(pb, 'the run stopped before any task');
     else {
       const before = runs.get(pb);
       const names = [...(before?.names ?? []), template.data.name];
-      runs.set(pb, { ok: (before?.ok ?? true) && results.every(r => r.status === 'successful'), names });
+      const test = [...(before?.testHosts ?? []), ...(tested ? [template.data.name] : [])];
+      runs.set(pb, { ok: (before?.ok ?? true) && results.every(r => r.status === 'successful'), names, testHosts: test });
     }
     if (skip) add({ name: `Idempotence: ${title}`, status: 'skip', summary: skip, details: [] });
     else if (results[0].status !== 'successful')
-      add({ name: `Idempotence: ${title}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10) });
-    else if (results[1].status !== 'successful') add({ name: `Idempotence: ${title}`, status: 'fail', summary: `second run ${results[1].status}`, details: [] });
+      add({ name: `Idempotence: ${title}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10).concat(notes) });
+    else if (results[1].status !== 'successful') add({ name: `Idempotence: ${title}`, status: 'fail', summary: `second run ${results[1].status}`, details: notes });
     else {
       const n = totalChanged(results[1].hosts);
       add({
         name: `Idempotence: ${title}`,
         status: n ? 'fail' : 'pass',
-        summary: n ? `second run changed ${n} thing(s)` : `second run changed nothing (${Object.keys(results[1].hosts).join(', ')})`,
-        details: results[1].changedTasks.map(c => `${c.host}: ${c.task}`),
+        summary: n ? `second run changed ${n} thing(s)` : `second run changed nothing (${Object.keys(results[1].hosts).join(', ')})${tested ? ' on test hosts' : ''}`,
+        details: [...results[1].changedTasks.map(c => `${c.host}: ${c.task}`), ...notes],
       });
     }
   }
@@ -580,7 +626,8 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       const others = templatesFor(templates, playbook).map(t => t.data.name);
       const left = others.filter(n => !run.names?.includes(n));
       const note = run.names && others.length > 1 ? `with ${run.names.join(', ')}${left.length ? `; not with ${left.join(', ')}` : ''}` : run.note;
-      return { playbook, level: run.ok ? 'run' : 'run-failed', note };
+      const where = run.testHosts?.length ? (run.testHosts.length === run.names?.length ? 'on test hosts' : `on test hosts with ${run.testHosts.join(', ')}`) : undefined;
+      return { playbook, level: run.ok ? 'run' : 'run-failed', note: [note, where].filter(Boolean).join('; ') || undefined };
     }
     const s = syntax.get(playbook);
     return { playbook, level: s === undefined ? 'none' : s ? 'syntax' : 'syntax-failed', note: notRun.get(playbook) };

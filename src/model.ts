@@ -25,6 +25,8 @@ export interface JobTemplate {
   survey: string;
   /** Which files the job sees: the folder, git-tracked files, or the last commit (what AWX will sync). */
   project_source: 'workspace' | 'tracked' | 'head';
+  /** Run against the throwaway hosts of .awxdev/test_hosts.yml instead of the real ones. */
+  test_hosts: boolean;
 }
 
 export const DEFAULT_JOB_TEMPLATE: JobTemplate = {
@@ -46,6 +48,7 @@ export const DEFAULT_JOB_TEMPLATE: JobTemplate = {
   survey_enabled: false,
   survey: '',
   project_source: 'workspace',
+  test_hosts: false,
 };
 
 export const JOB_TEMPLATE_HEADER = `# Local stand-in for an AWX / AAP job template. More templates can go in .awxdev/job_templates/.
@@ -58,5 +61,6 @@ export const JOB_TEMPLATE_HEADER = `# Local stand-in for an AWX / AAP job templa
 # survey_enabled: true asks the questions in the survey file at launch; answers override extra_vars
 # survey: path in the project     -> survey file; empty: .awxdev/survey.json
 # project_source: workspace (the folder) | tracked (git-tracked files) | head (last commit, what AWX syncs)
+# test_hosts: true runs against throwaway containers (.awxdev/test_hosts.yml) instead of the real hosts
 `;
 
