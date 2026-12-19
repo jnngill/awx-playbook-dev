@@ -3,7 +3,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, execFile, ChildProcess } from 'child_process';
-import { LOCAL_ENGINE, localJobEnv } from './hostEnv';
+import { LOCAL_ENGINE, deepMounts, localJobEnv } from './hostEnv';
 import { BuildInput, ContainerOptions, entryEnv, buildContainerArgs, buildPrivateDir, maskSecrets } from './jobBuilder';
 import { HostSummary, JobStatus, summarizeStats } from './jobTypes';
 
@@ -290,6 +290,7 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
     transcript += masked;
     o.onOutput(masked);
   };
+  const deep = local ? [] : deepMounts([o.project.projectDir, o.project.projectTar, privateDir, outputDir, collections, roles]);
   let rc: number;
   try {
     const proc = local
@@ -324,6 +325,8 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
     fs.rmSync(privateDir, { recursive: true, force: true });
     if (local) cleanRunnerDirs();
   }
+  if (rc !== 0 && deep.length && /Input\/output error/.test(transcript))
+    write(`\nWindows folders more than 16 levels deep can't be read from a container. Move the project to a shorter path. Too deep: ${deep[0]}\n`);
   const { runnerStatus, stats, changedTasks } = readRunnerResults(outputDir);
   let status: JobStatus;
   if (o.isCanceled?.() || runnerStatus === 'canceled') status = 'canceled';

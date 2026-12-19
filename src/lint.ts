@@ -84,7 +84,7 @@ function shortName(mod: string) {
 
 export function isPlaybookText(text: string): boolean {
   try {
-    const data = YAML.parse(text);
+    const data = YAML.parse(text, { logLevel: 'error' });
     return (
       Array.isArray(data) &&
       data.length > 0 &&
@@ -99,7 +99,7 @@ export function isPlaybookText(text: string): boolean {
 export function parseRequirementCollections(text: string): Set<string> {
   const out = new Set<string>();
   try {
-    const data = YAML.parse(text);
+    const data = YAML.parse(text, { logLevel: 'error' });
     const list = Array.isArray(data) ? [] : (data?.collections ?? []);
     for (const c of list) {
       const name = typeof c === 'string' ? c : c?.name;

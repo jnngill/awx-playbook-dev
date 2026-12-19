@@ -164,7 +164,9 @@ So use the dev container for editing and quick runs, and the preflight to decide
 
 - **SSH keys**: only the files named by `ssh_key_file` are shared, read-only, and only if written as `~/...`. After changing a key or the EE, run the setup again and rebuild.
 - **Forwarded SSH agent**: jobs don't see it, so they can only use the keys of their credentials.
-- **`localhost` in notifier URLs** means the container. Use `host.containers.internal` (Podman) or `host.docker.internal` (Docker) to reach your machine.
+- **`localhost` in notifier URLs** means the container. To reach a service on your computer, it must listen on all interfaces (not only `127.0.0.1`), and the URL needs an address the container can reach:
+  - Podman on Windows: `host.containers.internal` is Podman's Linux VM, not Windows. Use the address after `via` in `wsl -d podman-machine-default ip route show default`. It can change after a restart.
+  - Docker Desktop: `host.docker.internal` (not tested).
 - **Image**: it needs `tar` and what the VS Code server needs (glibc, libstdc++). `awx-ee` works.
 - **After updating this extension**, rebuild the container to get the new version there.
 
@@ -193,6 +195,7 @@ The extension re-reads its files whenever they change: `.awxdev/*`, `collections
 
 ## Limitations
 
+- On Windows, containers can't read folders nested more than 16 levels below the drive (a WSL limit). Keep projects on a shorter path.
 - No workflows, approvals, schedules or inventory sources (cloud/dynamic inventory plugins still work if you point `inventory` in the job template at a plugin config file in the project).
 - Slack uses an incoming webhook or a bot token; email uses SMTP.
 

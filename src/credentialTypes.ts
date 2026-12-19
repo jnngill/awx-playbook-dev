@@ -42,7 +42,7 @@ export const CRED_TYPES: CredTypeDef[] = [
     icon: 'lock',
     fields: [
       { id: 'vault_password', label: 'Vault password', secret: true },
-      { id: 'vault_id', label: 'Vault identifier (optional)', optional: true, placeholder: 'prod' },
+      { id: 'vault_id', label: 'Vault identifier', optional: true, placeholder: 'prod' },
     ],
   },
   {
@@ -94,7 +94,7 @@ export const CRED_TYPES: CredTypeDef[] = [
     icon: 'package',
     fields: [
       { id: 'url', label: 'Galaxy server URL', placeholder: 'https://console.redhat.com/api/automation-hub/content/published/' },
-      { id: 'auth_url', label: 'Auth server URL (optional)', optional: true, placeholder: 'https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token' },
+      { id: 'auth_url', label: 'Auth server URL', optional: true, placeholder: 'https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token' },
       { id: 'token', label: 'API token', secret: true, optional: true },
     ],
   },

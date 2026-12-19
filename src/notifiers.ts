@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as nodemailer from 'nodemailer';
 import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, readJobTemplate, readJsonChecked, updateJobTemplate, writeJson } from './project';
 import { JobResult, NotifierMeta, NotifyEvent, defaultMessage, eventFor, hostTable, webhookBody } from './jobTypes';
+import { inDevContainer, sendError } from './hostEnv';
 
 interface FieldSpec {
   id: string;
@@ -38,8 +39,8 @@ const TYPES: Record<NotifierMeta['type'], { label: string; icon: string; fields:
     icon: 'comment-discussion',
     fields: [
       { id: 'url', label: 'Incoming webhook URL', secret: true },
-      { id: 'channel', label: 'Channel (optional)', optional: true },
-      { id: 'username', label: 'Post as username (optional)', optional: true },
+      { id: 'channel', label: 'Channel', optional: true },
+      { id: 'username', label: 'Post as username', optional: true },
     ],
   },
   email: {
@@ -168,7 +169,7 @@ export async function notifyJob(store: NotifierStore, root: vscode.WorkspaceFold
       await sendNotification(meta, await store.getSecrets(root, meta.name), job);
       log(`Notification "${meta.name}" (${ev}) sent.`);
     } catch (e) {
-      log(`Notification "${meta.name}" (${ev}) failed: ${(e as Error).message}`);
+      log(`Notification "${meta.name}" (${ev}) failed: ${sendError(e, meta.fields.url, inDevContainer())}`);
     }
   }
 }
@@ -314,7 +315,7 @@ export function registerNotifiers(context: vscode.ExtensionContext, store: Notif
         await sendNotification(i.meta, await store.getSecrets(root, i.meta.name), job);
         vscode.window.showInformationMessage(`Test notification sent via "${i.meta.name}".`);
       } catch (e) {
-        vscode.window.showErrorMessage(`Test notification failed: ${(e as Error).message}`);
+        vscode.window.showErrorMessage(`Test notification failed: ${sendError(e, i.meta.fields.url, inDevContainer())}`);
       }
     })
   );

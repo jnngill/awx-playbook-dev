@@ -6,7 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { devContainerJson } from '../src/devContainerConfig';
 import { HOOK_MARK, hookBody, replaceHook } from '../src/hook';
-import { devContainerImage, inDevContainer, keyHome, localJobEnv } from '../src/hostEnv';
+import { deepMounts, devContainerImage, inDevContainer, keyHome, localJobEnv, sendError } from '../src/hostEnv';
 import { buildVsix, crc32 } from '../src/vsix';
 
 test('dev container: config shares only the named key files', () => {
@@ -46,4 +46,17 @@ test('vsix: packs the extension as a readable zip', () => {
   fs.writeFileSync(f, data);
   assert.ok(data.equals(buildVsix(process.cwd())));
   assert.ok(data.includes('extension/package.json'));
+});
+
+test('notifications: errors give the reason, and explain localhost in a dev container', () => {
+  const e = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+  assert.equal(sendError(e, 'http://localhost:1/x', false), 'fetch failed (ECONNREFUSED)');
+  assert.match(sendError(e, 'http://localhost:1/x', true), /ECONNREFUSED\)\. In the dev container, localhost is the container/);
+  assert.equal(sendError(new Error('HTTP 500'), 'http://example.com', true), 'HTTP 500');
+});
+
+test('mounts: Windows folders more than 16 levels deep are reported', () => {
+  const deep = (n: number) => 'C:\\' + Array(n).fill('d').join('\\');
+  assert.deepEqual(deepMounts([deep(16), deep(17), undefined], 'win32'), [deep(17)]);
+  assert.deepEqual(deepMounts([deep(17)], 'linux'), []);
 });
