@@ -6,6 +6,7 @@ import YAML from 'yaml';
 
 export * from './model';
 import { AWXDEV_DIR, DEFAULT_JOB_TEMPLATE, JOB_TEMPLATE_HEADER, JobTemplate } from './model';
+import { TEMPLATES_DIR, TemplateFile, loadTemplates, templatesFor } from './templates';
 
 /** Pick the workspace folder that contains (or should contain) the .awxdev directory. */
 export function getProjectRoot(resource?: vscode.Uri): vscode.WorkspaceFolder | undefined {
@@ -97,41 +98,90 @@ export function writeJson(file: string, data: unknown) {
   return writeText(file, JSON.stringify(data, null, 2) + '\n');
 }
 
-export function jobTemplatePath(root: vscode.WorkspaceFolder) {
-  return awxdevPath(root, 'job_template.yml');
-}
-
-export function readJobTemplate(root: vscode.WorkspaceFolder): JobTemplate {
-  return readJobTemplateChecked(root).data;
-}
-
-/** The job template, plus the parse error if job_template.yml is broken (then the defaults are returned). */
-export function readJobTemplateChecked(root: vscode.WorkspaceFolder): { data: JobTemplate; error?: string } {
-  const text = readText(jobTemplatePath(root));
-  if (text === undefined) return { data: { ...DEFAULT_JOB_TEMPLATE } };
+/** Every job template of the project, the default first. */
+export function jobTemplates(root: vscode.WorkspaceFolder): TemplateFile[] {
+  let names: string[] = [];
   try {
-    const parsed = (YAML.parse(text) ?? {}) as Partial<JobTemplate>;
-    if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('must be a mapping of job template fields');
-    return { data: { ...DEFAULT_JOB_TEMPLATE, ...parsed } };
-  } catch (e) {
-    return { data: { ...DEFAULT_JOB_TEMPLATE }, error: `job_template.yml: ${(e as Error).message.split('\n')[0]}` };
+    names = fs.readdirSync(path.join(root.uri.fsPath, TEMPLATES_DIR));
+  } catch {
+    /* only the default template */
   }
+  return loadTemplates(names, rel => readText(path.join(root.uri.fsPath, rel)));
 }
 
-/** Update fields of the job template while keeping the user's comments and layout. */
-export function updateJobTemplate(root: vscode.WorkspaceFolder, patch: Partial<JobTemplate>) {
-  const file = jobTemplatePath(root);
+/** The template that goes with the open playbook, else the first one. For the status bar and as a default choice. */
+export function currentTemplate(root: vscode.WorkspaceFolder, file = vscode.window.activeTextEditor?.document.uri): TemplateFile {
+  const all = jobTemplates(root);
+  if (file?.scheme !== 'file') return all[0];
+  const own = all.find(t => path.join(root.uri.fsPath, t.file) === file.fsPath);
+  return own ?? templatesFor(all, path.relative(root.uri.fsPath, file.fsPath))[0] ?? all[0];
+}
+
+/** Ask which template is meant; no question when there is only one. */
+export async function pickTemplate(root: vscode.WorkspaceFolder, placeHolder: string, list = jobTemplates(root)): Promise<TemplateFile | undefined> {
+  if (list.length <= 1) return list[0];
+  const pick = await vscode.window.showQuickPick(
+    list.map(t => ({ label: t.data.name, description: describeTemplate(t), detail: t.file, t })),
+    { placeHolder, matchOnDescription: true, ignoreFocusOut: true }
+  );
+  return pick?.t;
+}
+
+export function describeTemplate(t: TemplateFile): string {
+  const d = t.data;
+  return [d.playbook || 'any other playbook', d.job_type === 'check' ? 'check' : '', d.limit ? `limit ${d.limit}` : ''].filter(Boolean).join(' · ');
+}
+
+/** Update fields of a job template while keeping the user's comments and layout. */
+export function updateJobTemplate(root: vscode.WorkspaceFolder, file: string, patch: Partial<JobTemplate>) {
+  const full = path.join(root.uri.fsPath, file);
   let doc: YAML.Document;
-  const current = readText(file);
+  const current = readText(full);
   if (current !== undefined) {
     doc = YAML.parseDocument(current);
-    if (doc.errors.length) throw new Error(`Fix job_template.yml first: ${doc.errors[0].message.split('\n')[0]}`);
+    if (doc.errors.length) throw new Error(`Fix ${path.basename(file)} first: ${doc.errors[0].message.split('\n')[0]}`);
+    if (!doc.contents) doc.contents = new YAML.YAMLMap() as never;
   } else {
     doc = new YAML.Document({ ...DEFAULT_JOB_TEMPLATE });
     doc.commentBefore = JOB_TEMPLATE_HEADER.replace(/^# ?/gm, '').trimEnd();
   }
   for (const [k, v] of Object.entries(patch)) doc.set(k, v);
-  return writeText(file, doc.toString());
+  return writeText(full, doc.toString());
+}
+
+type ListField = 'credentials' | 'notifiers';
+
+/** Names of the templates that use a credential or notifier. */
+export function usedBy(list: TemplateFile[], field: ListField, name: string): string[] {
+  return list.filter(t => t.data[field].includes(name)).map(t => t.data.name);
+}
+
+/** Rename (or with undefined remove) a credential or notifier in every template that uses it. */
+export async function renameInTemplates(root: vscode.WorkspaceFolder, field: ListField, from: string, to?: string) {
+  for (const t of jobTemplates(root)) {
+    if (t.error || !t.data[field].includes(from)) continue;
+    await updateJobTemplate(root, t.file, { [field]: t.data[field].flatMap(n => (n !== from ? [n] : to ? [to] : [])) });
+  }
+}
+
+/** Attach to or detach from the template, or choose the templates when there are several. */
+export async function toggleInTemplates(root: vscode.WorkspaceFolder, field: ListField, name: string) {
+  const list = jobTemplates(root).filter(t => !t.error);
+  let chosen: TemplateFile[];
+  if (list.length === 1) chosen = list[0].data[field].includes(name) ? [] : list;
+  else {
+    const picks = await vscode.window.showQuickPick(
+      list.map(t => ({ label: t.data.name, description: describeTemplate(t), picked: t.data[field].includes(name), t })),
+      { canPickMany: true, placeHolder: `Job templates that use "${name}"`, ignoreFocusOut: true }
+    );
+    if (!picks) return;
+    chosen = picks.map(p => p.t);
+  }
+  for (const t of list) {
+    const has = t.data[field].includes(name);
+    if (has === chosen.includes(t)) continue;
+    await updateJobTemplate(root, t.file, { [field]: has ? t.data[field].filter(n => n !== name) : [...t.data[field], name] });
+  }
 }
 
 /**

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { AWXDEV_DIR } from './project';
+import { AWXDEV_DIR, jobTemplates } from './project';
 import { inventoryFile } from './inventory';
 
 /** Is this file one the extension reads its settings from? */
@@ -10,7 +10,7 @@ export function isConfigFile(fsPath: string): boolean {
   if (/\/(collections|roles)\/requirements\.ya?ml$/.test(norm)) return true;
   for (const wf of vscode.workspace.workspaceFolders ?? []) {
     try {
-      if (path.resolve(inventoryFile(wf)) === path.resolve(fsPath)) return true;
+      if (jobTemplates(wf).some(t => path.resolve(inventoryFile(wf, t.data)) === path.resolve(fsPath))) return true;
     } catch {
       /* no job template yet */
     }
@@ -55,11 +55,12 @@ export function watchConfig(context: vscode.ExtensionContext, refresh: () => voi
     inventoryWatchers.forEach(d => d.dispose());
     inventoryWatchers = [];
     for (const wf of vscode.workspace.workspaceFolders ?? []) {
-      const file = inventoryFile(wf);
-      const rel = path.relative(wf.uri.fsPath, file);
-      if (rel.startsWith('..') || rel.split(path.sep)[0] === AWXDEV_DIR) continue;
+      const rels = new Set(jobTemplates(wf).map(t => path.relative(wf.uri.fsPath, inventoryFile(wf, t.data))));
+      for (const rel of rels) {
+      if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split(path.sep)[0] === AWXDEV_DIR) continue;
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(wf, rel.split(path.sep).join('/')));
       inventoryWatchers.push(w, w.onDidChange(schedule), w.onDidCreate(schedule), w.onDidDelete(schedule));
+      }
     }
   };
   rewatchInventory();

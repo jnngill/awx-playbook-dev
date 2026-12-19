@@ -47,6 +47,35 @@ Output streams to a terminal named `AWX Job #N` (Ctrl+C cancels). The **Jobs** v
 | `set_stats` artifacts for workflows | Shown in the job summary and sent in notifications |
 | Notification templates on start / success / failure | Notifiers with the same events, webhook body uses the controller's field names |
 
+## Job templates
+
+A project starts with one job template, `.awxdev/job_template.yml`, used for every playbook. Add more from the **Job Templates** view (**+**, or duplicate an existing one); they are stored in `.awxdev/job_templates/`, one file each, and have the same fields.
+
+```yaml
+# .awxdev/job_templates/deploy-staging.yml
+name: Deploy staging
+playbook: deploy.yml                          # the playbook this template runs
+limit: staging
+credentials: [staging-ssh]
+survey_enabled: true
+survey: .awxdev/surveys/deploy-staging.json   # empty: .awxdev/survey.json
+```
+
+- **Which template runs?** The one whose `playbook` is the playbook you run. If several name it, you are asked. Playbooks that no template names use a template without `playbook`, normally the default one.
+- **Run** a template with its play button, or right-click it for prompt on launch, the idempotence check, its survey and delete. **Relaunch** uses the same template again.
+- **Credentials and notifiers**: the link button asks which templates use them.
+- **Execution environment**: each template can set its own `execution_environment`. Playbooks are syntax-checked in the EE of every template that runs them.
+- **Surveys**: a duplicated template keeps using the same survey file until you change `survey`.
+- **Inventory**: the Inventory view edits the first template's inventory, normally the default one's. If other templates use different files, edit those as text.
+
+In `.awxdev/preflight.yml`, `idempotence` takes playbooks or template names. A playbook with several templates is not run until you list the templates by name, so that the preflight never picks production by accident:
+
+```yaml
+idempotence:
+  - site.yml
+  - Deploy staging
+```
+
 ## Surveys
 
 **AWX: Edit Survey** (also the checklist icon in the Jobs view) creates `.awxdev/survey.json` and sets `survey_enabled: true` in the job template. The file uses the controller's **survey_spec** format, so the same JSON can go to the AWX / AAP API or the `survey_spec` option of the `ansible.controller.job_template` module:
@@ -145,7 +174,7 @@ The same checks run anywhere, for example in CI:
 node .git/hooks/awxdev-preflight.js --project . --source head
 ```
 
-Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>`, `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
+Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>` (for everything, whatever the job templates say), `--default-image <EE>` (for templates that name none), `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
 
 ## Working in a dev container
 

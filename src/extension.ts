@@ -7,7 +7,9 @@ import { NotifierStore, registerNotifiers } from './notifiers';
 import { JobManager, JobRecord, effectiveImage, openJobTemplate, requireEngine } from './runner';
 import { AwxDiagnostics } from './diagnostics';
 import { EE_PRESETS, newProject } from './scaffold';
-import { getProjectRoot, updateJobTemplate } from './project';
+import { currentTemplate, getProjectRoot, jobTemplates, updateJobTemplate } from './project';
+import { TemplateFile } from './templates';
+import { registerTemplates } from './templatesView';
 import { editSurvey } from './surveyUi';
 import { watchConfig } from './watch';
 import { PreflightUi } from './preflightUi';
@@ -20,6 +22,7 @@ export function activate(context: vscode.ExtensionContext) {
   const credentials = registerCredentials(context, credStore);
   const notifiers = registerNotifiers(context, notifierStore);
   const jobs = new JobManager(context, credStore, notifierStore);
+  const templates = registerTemplates(context, jobs);
   const diagnostics = new AwxDiagnostics(context);
   new PreflightUi(context, credStore);
   registerDevContainer(context, credStore);
@@ -28,6 +31,7 @@ export function activate(context: vscode.ExtensionContext) {
     inventory.refresh();
     credentials.refresh();
     notifiers.refresh();
+    templates.refresh();
     jobs.refreshStatus();
     diagnostics.updateAll();
   };
@@ -47,14 +51,14 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration(e => e.affectsConfiguration('awxDev') && refreshAll()),
     vscode.commands.registerCommand('awxDev.refreshAll', refreshAll),
     vscode.commands.registerCommand('awxDev.newProject', newProject),
-    vscode.commands.registerCommand('awxDev.editSurvey', editSurvey),
+    vscode.commands.registerCommand('awxDev.editSurvey', (t?: TemplateFile) => editSurvey(t)),
     vscode.commands.registerCommand('awxDev.runPlaybook', (uri?: vscode.Uri) => jobs.launch(uri, false)),
     vscode.commands.registerCommand('awxDev.runPlaybookPrompt', (uri?: vscode.Uri) => jobs.launch(uri, true)),
     vscode.commands.registerCommand('awxDev.runIdempotence', (uri?: vscode.Uri) => jobs.launch(uri, false, undefined, { idempotence: true })),
     vscode.commands.registerCommand('awxDev.stopJob', () => jobs.cancel()),
-    vscode.commands.registerCommand('awxDev.configureJobTemplate', async () => {
+    vscode.commands.registerCommand('awxDev.configureJobTemplate', async (t?: TemplateFile) => {
       const root = getProjectRoot();
-      if (root) await openJobTemplate(root);
+      if (root) await openJobTemplate(root, t);
     }),
     vscode.commands.registerCommand('awxDev.selectExecutionEnvironment', async () => {
       const root = getProjectRoot();
@@ -75,17 +79,19 @@ export function activate(context: vscode.ExtensionContext) {
       const scope = root
         ? await vscode.window.showQuickPick(
             [
-              { label: 'This project', detail: 'Saved as execution_environment in .awxdev/job_template.yml', v: 'project' },
+              ...jobTemplates(root).filter(t => !t.error).map(t => ({ label: `Job template: ${t.data.name}`, detail: `Saved as execution_environment in ${t.file}`, v: t.file })),
               { label: 'All projects', detail: 'Saved in the awxDev.executionEnvironment.image user setting', v: 'user' },
             ],
             { placeHolder: 'Where should this be saved?' }
           )
         : { v: 'user' };
       if (!scope) return;
-      if (scope.v === 'project' && root) updateJobTemplate(root, { execution_environment: image });
+      if (scope.v !== 'user' && root) await updateJobTemplate(root, scope.v, { execution_environment: image });
       else {
         await vscode.workspace.getConfiguration('awxDev').update('executionEnvironment.image', image, vscode.ConfigurationTarget.Global);
-        if (root) updateJobTemplate(root, { execution_environment: '' });
+        // The setting only applies where the template names no EE of its own.
+        const t = root && currentTemplate(root);
+        if (t && !t.error && t.data.execution_environment) await updateJobTemplate(root, t.file, { execution_environment: '' });
       }
       refreshAll();
       const next = await vscode.window.showInformationMessage(`Execution environment set to ${image}.`, 'Pull Now', 'Read Its Collections');

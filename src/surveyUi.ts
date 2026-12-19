@@ -1,21 +1,25 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { awxdevPath, ensureDir, readJobTemplate, updateJobTemplate, getProjectRoot } from './project';
+import { ensureDir, pickTemplate, updateJobTemplate, getProjectRoot } from './project';
+import { JobTemplate } from './model';
+import { DEFAULT_SURVEY_FILE, DEFAULT_TEMPLATE_FILE, SURVEYS_DIR, TemplateFile, slugFor } from './templates';
 import { SAMPLE_SURVEY, SurveySpec, choicesOf, coerceAnswer, defaultList, validateAnswer, validateSpec } from './survey';
 
-export function surveyPath(root: vscode.WorkspaceFolder) {
-  return awxdevPath(root, 'survey.json');
+export function surveyPath(root: vscode.WorkspaceFolder, jt: JobTemplate) {
+  const rel = jt.survey || DEFAULT_SURVEY_FILE;
+  return path.isAbsolute(rel) ? rel : path.join(root.uri.fsPath, rel);
 }
 
-export function loadSurvey(root: vscode.WorkspaceFolder): { spec?: SurveySpec; error?: string } {
-  const file = surveyPath(root);
-  if (!fs.existsSync(file)) return { error: 'survey_enabled is true in the job template, but .awxdev/survey.json does not exist. Run "AWX: Edit Survey".' };
+export function loadSurvey(root: vscode.WorkspaceFolder, jt: JobTemplate): { spec?: SurveySpec; error?: string } {
+  const file = surveyPath(root, jt);
+  const shown = jt.survey || DEFAULT_SURVEY_FILE;
+  if (!fs.existsSync(file)) return { error: `survey_enabled is true in the job template "${jt.name}", but ${shown} does not exist. Run "AWX: Edit Survey".` };
   let data: unknown;
   try {
     data = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (e) {
-    return { error: `.awxdev/survey.json is not valid JSON: ${(e as Error).message}` };
+    return { error: `${shown} is not valid JSON: ${(e as Error).message}` };
   }
   const { spec, errors } = validateSpec(data);
   return spec ? { spec } : { error: `Survey problems: ${errors.join(' ')}` };
@@ -83,17 +87,25 @@ export async function promptSurvey(spec: SurveySpec): Promise<{ vars: Record<str
   return { vars, passwords };
 }
 
-export async function editSurvey() {
+export async function editSurvey(template?: TemplateFile) {
   const root = getProjectRoot();
   if (!root) return;
-  const file = surveyPath(root);
+  const t = template?.data ? template : await pickTemplate(root, 'Edit the survey of which job template?');
+  if (!t) return;
+  const patch: Partial<JobTemplate> = {};
+  if (!t.data.survey && !t.data.survey_enabled && t.file !== DEFAULT_TEMPLATE_FILE) {
+    // A template other than the default gets its own questions instead of sharing the default survey.
+    const dir = path.join(root.uri.fsPath, SURVEYS_DIR);
+    patch.survey = `${SURVEYS_DIR}/${slugFor(t.data.name, fs.existsSync(dir) ? fs.readdirSync(dir) : [])}.json`;
+  }
+  const file = surveyPath(root, { ...t.data, ...patch });
   if (!fs.existsSync(file)) {
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, JSON.stringify(SAMPLE_SURVEY, null, 2) + '\n', 'utf8');
   }
-  if (!readJobTemplate(root).survey_enabled) {
-    updateJobTemplate(root, { survey_enabled: true });
-    vscode.window.showInformationMessage('Survey enabled in .awxdev/job_template.yml (survey_enabled: true). Each run now asks the survey questions.');
+  if (!t.data.survey_enabled) {
+    await updateJobTemplate(root, t.file, { ...patch, survey_enabled: true });
+    vscode.window.showInformationMessage(`Survey enabled for "${t.data.name}" (survey_enabled: true in ${t.file}). Each run now asks the survey questions.`);
   }
   await vscode.window.showTextDocument(vscode.Uri.file(file));
 }

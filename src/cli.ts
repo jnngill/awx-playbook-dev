@@ -1,12 +1,12 @@
 // awxdev-preflight: "ready to push" checks from a terminal, CI, or the git pre-push hook.
 //   node awxdev-preflight.js [--project DIR] [--source head|tracked|workspace] [--rev REV]
-//                            [--image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]
+//                            [--image IMAGE] [--default-image IMAGE] [--engine podman|docker]
+//                            [--no-idempotence] [--strict] [--json] [--hook]
 // Exit code 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = usage / setup error.
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import YAML from 'yaml';
 import { detectEngineHeadless, execText, ProjectSource } from './core';
 import { PreflightReport, parsePreflightConfig, reportSummary, runPreflight } from './preflight';
 import { AWXDEV_DIR } from './model';
@@ -32,7 +32,7 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<number> {
   if (flag('help') || flag('h')) {
-    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]\nExit 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
+    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--default-image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]\nExit 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
     return 0;
   }
   if (process.env.AWXDEV_SKIP_PREFLIGHT === '1') {
@@ -61,13 +61,9 @@ async function main(): Promise<number> {
   if (flag('no-idempotence')) config.idempotence = [];
   if (flag('strict')) config.strict = true;
 
-  let jt: Record<string, unknown> = {};
-  try {
-    jt = (YAML.parse(fs.readFileSync(path.join(root, AWXDEV_DIR, 'job_template.yml'), 'utf8')) ?? {}) as Record<string, unknown>;
-  } catch {
-    /* defaults */
-  }
-  const image = arg('image') || (typeof jt.execution_environment === 'string' && jt.execution_environment) || process.env.AWXDEV_EE_IMAGE || DEFAULT_IMAGE;
+  // Job templates name their own EE; --image overrides them all, --default-image is for those that name none.
+  const forceImage = arg('image') || undefined;
+  const image = forceImage || arg('default-image') || process.env.AWXDEV_EE_IMAGE || DEFAULT_IMAGE;
   const engine = arg('engine') ?? (await detectEngineHeadless());
 
   // In the pre-push hook git passes "<local ref> <local sha> <remote ref> <remote sha>" lines: check each pushed commit.
@@ -93,12 +89,13 @@ async function main(): Promise<number> {
         /* reported by the git check */
       }
     }
-    log(`\n\x1b[1mAWX preflight\x1b[0m  ${path.basename(root)}  ·  ${label}  ·  EE ${image}${engine ? ` (${engine})` : ''}\n\n`);
+    log(`\n\x1b[1mAWX preflight\x1b[0m  ${path.basename(root)}  ·  ${label}  ·  ${forceImage ? '' : 'default '}EE ${image}${engine ? ` (${engine})` : ''}\n\n`);
     const report = await runPreflight(
       {
         root,
         engine,
         image,
+        forceImage,
         cacheDir: path.join(base, 'cache'),
         workDir: path.join(base, 'work'),
         container: { pull: 'missing', selinuxRelabel: process.env.AWXDEV_SELINUX === '1', extraArgs: (process.env.AWXDEV_CONTAINER_ARGS ?? '').split(' ').filter(Boolean) },

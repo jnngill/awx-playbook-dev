@@ -3,9 +3,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Finding, Fix, lintText, parseGalaxyList, parseRequirementCollections, Severity } from './lint';
 import * as os from 'os';
-import { awxdevPath, getProjectRoot, readJobTemplate, readJson, readText, updateJobTemplate } from './project';
+import { awxdevPath, getProjectRoot, currentTemplate, jobTemplates, pickTemplate, readJson, readText, updateJobTemplate } from './project';
 import { checkConfig, configKind, ConfigKind } from './configCheck';
 import { expandKeyPath } from './credentialTypes';
+import { templatesFor } from './templates';
 import { effectiveImage, requireEngine } from './runner';
 import { inDevContainer, keyHome, localJobEnv } from './hostEnv';
 import { spawn } from 'child_process';
@@ -27,17 +28,18 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     ctx.subscriptions.push(
       this.collection,
       vscode.languages.registerCodeActionsProvider([{ language: 'yaml' }, { language: 'ansible' }], this, { providedCodeActionKinds: AwxDiagnostics.kinds }),
-      vscode.commands.registerCommand('awxDev.applyJobTemplateExtraVars', (rootUri: string, vars: Record<string, unknown>) => {
+      vscode.commands.registerCommand('awxDev.applyJobTemplateExtraVars', async (rootUri: string, vars: Record<string, unknown>, playbook: string) => {
         const root = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(rootUri));
         if (!root) return;
-        const jt = readJobTemplate(root);
-        const merged = { ...vars, ...(jt.extra_vars ?? {}) };
-        updateJobTemplate(root, { extra_vars: merged });
+        const found = templatesFor(jobTemplates(root), path.relative(root.uri.fsPath, playbook));
+        const t = await pickTemplate(root, 'Add the variables to which job template?', found.length ? found : undefined);
+        if (!t) return;
+        await updateJobTemplate(root, t.file, { extra_vars: { ...vars, ...(t.data.extra_vars ?? {}) } });
         const names = Object.keys(vars);
         if (names.length)
           vscode.window
-            .showInformationMessage(`Added ${names.join(', ')} to extra_vars in .awxdev/job_template.yml. Set the values there; on the controller use a survey.`, 'Open Job Template')
-            .then(p => p && vscode.commands.executeCommand('awxDev.configureJobTemplate'));
+            .showInformationMessage(`Added ${names.join(', ')} to extra_vars in ${t.file}. Set the values there; on the controller use a survey.`, 'Open Job Template')
+            .then(p => p && vscode.commands.executeCommand('awxDev.configureJobTemplate', t));
       }),
       vscode.workspace.onDidOpenTextDocument(d => this.update(d)),
       vscode.workspace.onDidChangeTextDocument(e => this.update(e.document)),
@@ -65,6 +67,8 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     const problems = checkConfig(kind, doc.getText(), {
       credentialNames: root ? names(awxdevPath(root, 'credentials.json')) : [],
       notifierNames: root ? names(awxdevPath(root, 'notifiers.json')) : [],
+      exists: root ? rel => fs.existsSync(path.join(root.uri.fsPath, rel)) : undefined,
+      otherTemplateNames: root && kind === 'job_template' ? jobTemplates(root).filter(t => path.join(root.uri.fsPath, t.file) !== doc.uri.fsPath).map(t => t.data.name) : undefined,
       surveyExists: root ? readText(awxdevPath(root, 'survey.json')) !== undefined : false,
       readKey: root ? p => fs.readFileSync(expandKeyPath(p, keyHome(), root.uri.fsPath, path.join, path.isAbsolute), 'utf8') : undefined,
     });
@@ -93,7 +97,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     let ee: Set<string> | undefined;
     let reqs = new Set<string>();
     if (root) {
-      image = effectiveImage(root);
+      image = effectiveImage(root, currentTemplate(root, doc.uri).data);
       const cached = this.ctx.globalState.get<string[]>(this.eeKey(image));
       if (cached) ee = new Set(cached);
       for (const f of ['collections/requirements.yml', 'collections/requirements.yaml']) {
@@ -138,7 +142,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     for (const e of fix.edits) a.edit.replace(doc.uri, new vscode.Range(e.line, e.col, e.endLine, e.endCol), e.newText);
     const root = getProjectRoot(doc.uri);
     if (fix.jobTemplateExtraVars && root) {
-      a.command = { command: 'awxDev.applyJobTemplateExtraVars', title: fix.title, arguments: [root.uri.toString(), fix.jobTemplateExtraVars] };
+      a.command = { command: 'awxDev.applyJobTemplateExtraVars', title: fix.title, arguments: [root.uri.toString(), fix.jobTemplateExtraVars, doc.uri.fsPath] };
     } else if (fix.command) {
       a.command = { command: fix.command, title: fix.title };
     }

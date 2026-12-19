@@ -6,7 +6,7 @@ import * as crypto from 'crypto';
 import { CredentialStore } from './credentials';
 import { awxdevPath, ensureDir, getProjectRoot, readText } from './project';
 import { PREFLIGHT_TEMPLATE, PreflightReport, parsePreflightConfig, reportSummary, runPreflight } from './preflight';
-import { detectEngine, effectiveImage } from './runner';
+import { defaultImage, detectEngine } from './runner';
 import { execText } from './core';
 import { saveDirtyConfig } from './watch';
 import { blockedInDevContainer } from './devContainer';
@@ -56,11 +56,10 @@ export class PreflightUi {
     if (dirty.length && config.source !== 'head') await Promise.all(dirty.map(d => d.save()));
 
     const cfg = vscode.workspace.getConfiguration('awxDev');
-    const image = effectiveImage(root);
+    const image = defaultImage();
     const engine = await detectEngine();
     const key = crypto.createHash('sha1').update(root.uri.toString()).digest('hex').slice(0, 12);
     const storage = this.ctx.globalStorageUri.fsPath;
-    const cached = this.ctx.globalState.get<string[]>(`awxDev.eeCollections:${image}`);
 
     const write = new vscode.EventEmitter<string>();
     let ready: () => void;
@@ -73,7 +72,7 @@ export class PreflightUi {
     term.show(true);
     await opened;
     const log = (s: string) => write.fire(s.replace(/\r?\n/g, '\r\n'));
-    log(`\x1b[1mAWX preflight\x1b[0m  ${root.name}  ·  source: ${config.source}  ·  EE ${image}${engine ? ` (${engine})` : ''}\n`);
+    log(`\x1b[1mAWX preflight\x1b[0m  ${root.name}  ·  source: ${config.source}  ·  default EE ${image}${engine ? ` (${engine})` : ''}\n`);
     if (dirty.length && config.source === 'head') log(`\x1b[33m! ${dirty.length} unsaved editor(s); the preflight checks the last commit.\x1b[0m\n`);
     log('\n');
 
@@ -95,7 +94,10 @@ export class PreflightUi {
             selinuxRelabel: cfg.get<boolean>('container.selinuxRelabel', false),
             extraArgs: cfg.get<string[]>('container.extraArgs', []),
           },
-          eeCollections: cached ? new Set(cached) : undefined,
+          eeCollections: img => {
+            const cached = this.ctx.globalState.get<string[]>(`awxDev.eeCollections:${img}`);
+            return cached && new Set(cached);
+          },
           hostKeyChecking: cfg.get<boolean>('run.hostKeyChecking', false),
           userName: os.userInfo().username,
           getSecrets: async name => (this.creds.get(root, name) ? this.creds.getSecrets(root, name) : undefined),
@@ -158,7 +160,7 @@ export class PreflightUi {
     } catch {
       return void vscode.window.showErrorMessage(`${root.name} is not a git repository. Run "git init" first.`);
     }
-    const image = effectiveImage(root);
+    const image = defaultImage();
     ensureDir(p.hooks);
     fs.copyFileSync(path.join(this.ctx.extensionPath, 'dist', 'cli.js'), p.script);
     const existing = fs.existsSync(p.hook) ? fs.readFileSync(p.hook, 'utf8') : '';
@@ -209,7 +211,7 @@ export class PreflightUi {
         if (!fs.existsSync(p.script)) continue;
         fs.copyFileSync(path.join(this.ctx.extensionPath, 'dist', 'cli.js'), p.script);
         const text = fs.existsSync(p.hook) ? fs.readFileSync(p.hook, 'utf8') : '';
-        const image = text.match(/--hook .*--image "([^"]+)"/)?.[1];
+        const image = text.match(/--hook .*--(?:default-)?image "([^"]+)"/)?.[1];
         const next = image ? replaceHook(text, hookBody(p.prefix, image)) : text;
         if (next !== text) fs.writeFileSync(p.hook, next, 'utf8');
       } catch {

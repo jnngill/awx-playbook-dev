@@ -2,6 +2,7 @@
 import YAML from 'yaml';
 import { CRED_TYPES, looksLikePrivateKey } from './credentialTypes';
 import { validateSpec } from './survey';
+import { normalizePlaybook } from './templates';
 
 export interface ConfigProblem {
   severity: 'error' | 'warning';
@@ -16,6 +17,10 @@ export interface ConfigContext {
   credentialNames: string[];
   notifierNames: string[];
   surveyExists: boolean;
+  /** Does a project-relative file exist? Without it only the default survey is checked. */
+  exists?: (rel: string) => boolean;
+  /** Names of the project's other job templates. */
+  otherTemplateNames?: string[];
   /** Read an ssh_key_file path (expanded by the caller); throws when it cannot be read. */
   readKey?: (p: string) => string;
 }
@@ -26,7 +31,8 @@ export function configKind(fileName: string): ConfigKind | undefined {
   const n = fileName.replace(/\\/g, '/');
   if (!n.includes('/.awxdev/')) return undefined;
   const base = n.split('/').pop()!;
-  if (/^job_template\.ya?ml$/.test(base)) return 'job_template';
+  if (/^job_template\.ya?ml$/.test(base) || /\/\.awxdev\/job_templates\/[^/]+\.ya?ml$/.test(n)) return 'job_template';
+  if (/\/\.awxdev\/surveys\/[^/]+\.json$/.test(n)) return 'survey';
   if (base === 'credentials.json') return 'credentials';
   if (base === 'notifiers.json') return 'notifiers';
   if (base === 'survey.json') return 'survey';
@@ -118,7 +124,17 @@ export function checkConfig(kind: ConfigKind, text: string, ctx: ConfigContext):
     if (jt.project_source !== undefined && !['workspace', 'tracked', 'head'].includes(String(jt.project_source)))
       out.push({ severity: 'error', message: 'project_source must be workspace, tracked or head.', ...find(text, 'project_source:') });
     if (jt.job_type !== undefined && !['run', 'check'].includes(String(jt.job_type))) out.push({ severity: 'error', message: 'job_type must be "run" or "check".', ...find(text, 'job_type:') });
-    if (jt.survey_enabled === true && !ctx.surveyExists) out.push({ severity: 'warning', message: 'survey_enabled is true but .awxdev/survey.json does not exist (run "AWX: Edit Survey").', ...find(text, 'survey_enabled:') });
+    const inProject = (p: string) => !/^([a-zA-Z]:|[\\/])/.test(p) && !p.split(/[\\/]/).includes('..');
+    const survey = String(jt.survey ?? '');
+    if (jt.survey_enabled === true && !(survey ? !ctx.exists || ctx.exists(survey) : ctx.surveyExists))
+      out.push({ severity: 'warning', message: `survey_enabled is true but ${survey || '.awxdev/survey.json'} does not exist (run "AWX: Edit Survey").`, ...find(text, survey ? 'survey:' : 'survey_enabled:') });
+    if (jt.playbook) {
+      const pb = normalizePlaybook(jt.playbook);
+      if (!inProject(pb)) out.push({ severity: 'error', message: 'playbook must be a path inside the project.', ...find(text, 'playbook:') });
+      else if (ctx.exists && !ctx.exists(pb)) out.push({ severity: 'error', message: `Playbook ${pb} does not exist.`, ...find(text, 'playbook:') });
+    }
+    if (jt.name && ctx.otherTemplateNames?.includes(String(jt.name)))
+      out.push({ severity: 'error', message: `Another job template is also called "${jt.name}". Names must be unique, as in AWX.`, ...find(text, 'name:') });
     if (jt.extra_vars !== undefined && (jt.extra_vars === null || typeof jt.extra_vars !== 'object' || Array.isArray(jt.extra_vars)))
       out.push({ severity: 'error', message: 'extra_vars must be a mapping.', ...find(text, 'extra_vars:') });
     return out;

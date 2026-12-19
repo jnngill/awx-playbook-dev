@@ -10,7 +10,8 @@ import { isPlaybookText, lintText } from './lint';
 import { keyHome } from './hostEnv';
 import { checkConfig, configKind } from './configCheck';
 import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolveKeyFile, validateCombination } from './credentialTypes';
-import { AWXDEV_DIR, DEFAULT_JOB_TEMPLATE, JobTemplate } from './model';
+import { AWXDEV_DIR } from './model';
+import { DEFAULT_INVENTORY_FILE, DEFAULT_SURVEY_FILE, TEMPLATES_DIR, SURVEYS_DIR, TemplateFile, loadTemplates, resolveRun, templatesFor } from './templates';
 import { SurveySpec, surveyDefaults, validateSpec } from './survey';
 
 export interface PreflightConfig {
@@ -33,11 +34,12 @@ export const PREFLIGHT_TEMPLATE = `# "Ready to push" checks (AWX: Preflight, the
 source: head
 syntax_check: true        # ansible-playbook --syntax-check of every playbook inside the execution environment
 ansible_lint: auto        # auto: run if the EE has ansible-lint | on: required, failures block | off
-# Playbooks to run twice with the job template's credentials, inventory and survey defaults.
+# Playbooks or job templates to run twice with the template's credentials, inventory and survey defaults.
+# If a playbook has several job templates, list the ones to run by name.
 # The second run must report no changes. These runs DO change the hosts in the inventory.
 # Playbooks not listed here are only syntax-checked, and the result says so.
 idempotence: []
-#  - site.yml
+#  - site.yml              # a playbook, or the name of a job template
 exclude: []               # playbooks (project-relative paths) to skip
 strict: false             # true: warnings (uncommitted changes, playbooks that were not run) also block the push
 `;
@@ -100,12 +102,15 @@ export interface PreflightReport {
 export interface PreflightEnv {
   root: string;
   engine?: string;
+  /** EE for job templates that name none. */
   image: string;
+  /** Use this EE for everything, whatever the templates say (--image). */
+  forceImage?: string;
   cacheDir: string;
   workDir: string;
   container: Omit<ContainerOptions, 'engine'>;
   rev?: string; // commit to check when source is head (pre-push hook passes the pushed commit)
-  eeCollections?: Set<string>;
+  eeCollections?: (image: string) => Set<string> | undefined;
   hostKeyChecking: boolean;
   userName: string;
   /** Stored secrets for a credential, or undefined when they are not available (command line). */
@@ -183,18 +188,23 @@ function readIf(file: string): string | undefined {
   }
 }
 
-function readJobTemplateFile(root: string): JobTemplate {
-  try {
-    return { ...DEFAULT_JOB_TEMPLATE, ...((YAML.parse(readIf(path.join(root, AWXDEV_DIR, 'job_template.yml')) ?? '') ?? {}) as Partial<JobTemplate>) };
-  } catch {
-    return { ...DEFAULT_JOB_TEMPLATE };
-  }
+export function readTemplates(root: string): TemplateFile[] {
+  const dir = path.join(root, TEMPLATES_DIR);
+  return loadTemplates(fs.existsSync(dir) ? fs.readdirSync(dir) : [], rel => readIf(path.join(root, rel)));
+}
+
+const imageOf = (env: PreflightEnv, t?: TemplateFile) => env.forceImage || t?.data.execution_environment || env.image;
+
+function inventoryPath(root: string, t?: TemplateFile) {
+  const rel = t?.data.inventory || DEFAULT_INVENTORY_FILE;
+  return path.isAbsolute(rel) ? rel : path.join(root, rel);
 }
 
 /** Build a job for an unattended run (idempotence): job template + credentials + survey defaults. */
-export async function prepareUnattendedJob(env: PreflightEnv, playbook: string, jobId: number, rev: string): Promise<{ input?: BuildInput; secretValues: string[]; skip?: string }> {
+export async function prepareUnattendedJob(env: PreflightEnv, template: TemplateFile, playbook: string, jobId: number, rev: string): Promise<{ input?: BuildInput; secretValues: string[]; skip?: string }> {
   const root = env.root;
-  const jt = readJobTemplateFile(root);
+  const jt = template.data;
+  if (jt.job_type === 'check') return { secretValues: [], skip: `"${jt.name}" is a check-mode template (job_type: check), which never changes anything` };
   const metas = JSON.parse(readIf(path.join(root, AWXDEV_DIR, 'credentials.json')) ?? '[]') as CredentialMeta[];
   const chosen: CredentialMeta[] = [];
   for (const n of jt.credentials) {
@@ -219,27 +229,27 @@ export async function prepareUnattendedJob(env: PreflightEnv, playbook: string, 
   }
   let extra = { ...(jt.extra_vars ?? {}) } as Record<string, unknown>;
   if (jt.survey_enabled) {
-    const raw = readIf(path.join(root, AWXDEV_DIR, 'survey.json'));
+    const raw = readIf(path.isAbsolute(jt.survey) ? jt.survey : path.join(root, jt.survey || DEFAULT_SURVEY_FILE));
     const { spec, errors } = validateSpec(raw ? JSON.parse(raw) : undefined);
     if (!spec) return { secretValues, skip: `survey: ${errors.join(' ')}` };
     const d = surveyDefaults(spec as SurveySpec);
     if (d.missing.length) return { secretValues, skip: `survey questions without a default: ${d.missing.join(', ')}` };
     extra = { ...extra, ...d.vars };
   }
-  const invRel = jt.inventory || `${AWXDEV_DIR}/inventory.yml`;
-  const invFile = path.isAbsolute(invRel) ? invRel : path.join(root, invRel);
+  const invFile = inventoryPath(root, template);
   const ext = path.extname(invFile).toLowerCase();
   return {
     secretValues,
     input: {
       jobId,
       jobName: `${jt.name} (preflight)`,
+      jobTemplateId: template.id,
       playbook,
       projectName: path.basename(root),
       projectRevision: rev,
       inventoryText: readIf(invFile) ?? 'all: {}\n',
       inventoryFileName: ext === '.yml' || ext === '.yaml' ? 'hosts.yml' : ext === '.json' ? 'hosts.json' : 'hosts',
-      image: env.image,
+      image: imageOf(env, template),
       jobType: 'run',
       limit: jt.limit ?? '',
       verbosity: 0,
@@ -321,7 +331,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     if (c.details.length > 25) env.log(`    … ${c.details.length - 25} more\n`);
   };
   const syntax = new Map<string, boolean>(); // playbook -> syntax check passed
-  const runs = new Map<string, { ok: boolean; note?: string }>(); // playbooks that were really run
+  const runs = new Map<string, { ok: boolean; names?: string[]; note?: string }>(); // playbooks that were really run
   const notRun = new Map<string, string>(); // asked for in idempotence:, but could not run
   const warnOrFail = (warn: boolean): CheckStatus => (warn ? (cfg.strict ? 'fail' : 'warn') : 'pass');
 
@@ -371,13 +381,18 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     };
     const details: string[] = [];
     let errors = 0;
-    for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    const templates = readTemplates(env.root);
+    const inDir = (sub: string) => (fs.existsSync(path.join(env.root, sub)) ? fs.readdirSync(path.join(env.root, sub)) : []);
+    const configFiles = [...inDir(AWXDEV_DIR), ...inDir(TEMPLATES_DIR).map(f => `job_templates/${f}`), ...inDir(SURVEYS_DIR).map(f => `surveys/${f}`)];
+    for (const f of configFiles) {
       const kind = configKind(path.join(dir, f));
       if (!kind) continue;
       const problems = checkConfig(kind, readIf(path.join(dir, f)) ?? '', {
         credentialNames: names('credentials.json'),
         notifierNames: names('notifiers.json'),
         surveyExists: fs.existsSync(path.join(dir, 'survey.json')),
+        exists: rel => fs.existsSync(path.join(env.root, rel)),
+        otherTemplateNames: templates.filter(t => t.file !== `${AWXDEV_DIR}/${f}`).map(t => t.data.name),
         readKey: p => fs.readFileSync(expandKeyPath(p, keyHome(), env.root, path.join, path.isAbsolute), 'utf8'),
       });
       for (const p of problems) {
@@ -390,6 +405,8 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   }
 
   // 3. playbooks and AWX compatibility
+  const templates = readTemplates(env.root);
+  const imagesFor = (pb: string) => [...new Set([...(templatesFor(templates, pb).length ? templatesFor(templates, pb) : [undefined])].map(t => imageOf(env, t)))];
   const playbooks = await findPlaybooks(view, cfg.exclude);
   {
     const details: string[] = [];
@@ -399,7 +416,10 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     const taskFiles = files.filter(f => /(^|\/)roles\/[^/]+\/(tasks|handlers)\/[^/]+\.ya?ml$/.test(f));
     for (const f of [...playbooks, ...taskFiles]) {
       const text = (await view.read(f)) ?? '';
-      for (const x of lintText(text, { requireFqcn: true, eeCollections: env.eeCollections, eeImage: env.image }, taskFiles.includes(f) ? 'tasks' : 'auto')) {
+      // A role can be used from any playbook, so its collections are only checked when there is one EE.
+      const images = taskFiles.includes(f) ? [...new Set(playbooks.flatMap(imagesFor))] : imagesFor(f);
+      const image = images.length === 1 ? images[0] : undefined;
+      for (const x of lintText(text, { requireFqcn: true, eeCollections: image ? env.eeCollections?.(image) : undefined, eeImage: image }, taskFiles.includes(f) ? 'tasks' : 'auto')) {
         if (x.severity === 'info') continue;
         if (x.severity === 'error') errors++;
         else warnings++;
@@ -425,23 +445,37 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   } else if (needsEE) {
     project = await snapshotProject(env.root, view.source, path.join(env.workDir, 'snapshot'), rev ?? 'HEAD');
   }
-  if (cfg.syntax_check && playbooks.length && env.engine && project) {
-    env.log(`\x1b[2m  … syntax-checking ${playbooks.length} playbook(s) in ${env.image}\x1b[0m\n`);
+  // Each playbook is checked in the EE and with the inventory of every template that runs it.
+  const groups = new Map<string, { image: string; inventory: string; playbooks: string[] }>();
+  for (const pb of playbooks) {
+    const found = templatesFor(templates, pb);
+    for (const t of found.length ? found : [undefined]) {
+      const g = { image: imageOf(env, t), inventory: inventoryPath(env.root, t), playbooks: [] as string[] };
+      const key = `${g.image}|${g.inventory}`;
+      const group = groups.get(key) ?? g;
+      if (!group.playbooks.includes(pb)) group.playbooks.push(pb);
+      groups.set(key, group);
+    }
+  }
+  if (!cfg.syntax_check) add({ name: 'Syntax check in EE', status: 'skip', summary: 'disabled in preflight.yml', details: [] });
+  for (const group of cfg.syntax_check && env.engine && project ? groups.values() : []) {
+    const { image, playbooks } = group;
+    env.log(`\x1b[2m  … syntax-checking ${playbooks.length} playbook(s) in ${image}\x1b[0m\n`);
     const jobDir = path.join(env.workDir, 'syntax');
     fs.rmSync(jobDir, { recursive: true, force: true });
-    const invRel = readJobTemplateFile(env.root).inventory || `${AWXDEV_DIR}/inventory.yml`;
-    const inv = readIf(path.isAbsolute(invRel) ? invRel : path.join(env.root, invRel)) ?? 'all: {}\n';
+    const inv = readIf(group.inventory) ?? 'all: {}\n';
+    const ext = path.extname(group.inventory).toLowerCase();
     const input: BuildInput = {
       jobId: 0, jobName: 'preflight', playbook: playbooks[0], projectName: path.basename(env.root), projectRevision: rev ?? '', inventoryText: inv,
-      inventoryFileName: 'hosts.yml', image: env.image, jobType: 'run', limit: '', verbosity: 0, forks: 0, jobTags: '', skipTags: '', diffMode: false,
+      inventoryFileName: ext === '.yml' || ext === '.yaml' ? 'hosts.yml' : ext === '.json' ? 'hosts.json' : 'hosts', image: image, jobType: 'run', limit: '', verbosity: 0, forks: 0, jobTags: '', skipTags: '', diffMode: false,
       timeout: 0, extraVars: {}, injection: emptyInjection(), credentialNames: [], userName: env.userName, hostKeyChecking: false,
       installRequirements: true, forceRequirements: false, launchType: 'manual',
     };
     let transcript = '';
     const r = await runJob({
-      engine: env.engine,
+      engine: env.engine!,
       input,
-      project,
+      project: project!,
       jobDir,
       cacheDir: env.cacheDir,
       container: env.container,
@@ -458,7 +492,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       let failed = 0;
       playbooks.forEach((pb, i) => {
         const rc = Number(readIf(path.join(out, `syntax-${i + 1}.rc`)) ?? '1');
-        syntax.set(pb, rc === 0);
+        syntax.set(pb, (syntax.get(pb) ?? true) && rc === 0);
         if (rc !== 0) {
           failed++;
           const d = parseSyntaxError(readIf(path.join(out, `syntax-${i + 1}.log`)) ?? '', pb);
@@ -466,7 +500,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
           details.push(`${d.file}:${d.line + 1}: ${d.message}`);
         }
       });
-      add({ name: 'Syntax check in EE', status: failed ? 'fail' : 'pass', summary: failed ? `${failed} of ${playbooks.length} playbook(s) fail` : `${playbooks.length} playbook(s) ok in ${env.image}`, details });
+      add({ name: 'Syntax check in EE', status: failed ? 'fail' : 'pass', summary: failed ? `${failed} of ${playbooks.length} playbook(s) fail` : `${playbooks.length} playbook(s) ok in ${image}`, details });
       if (cfg.ansible_lint !== 'off') {
         if (fs.existsSync(path.join(out, 'lint.missing'))) {
           add({ name: 'ansible-lint', status: cfg.ansible_lint === 'on' ? 'fail' : 'skip', summary: 'not available in this execution environment', details: [] });
@@ -478,26 +512,33 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
         }
       }
     }
-  } else if (!cfg.syntax_check) {
-    add({ name: 'Syntax check in EE', status: 'skip', summary: 'disabled in preflight.yml', details: [] });
   }
 
   // 5. idempotence: run twice, the second run must change nothing
-  for (const pb of cfg.idempotence) {
+  for (const entry of cfg.idempotence) {
     if (!env.engine || !project) break;
-    if (!playbooks.includes(pb)) {
-      add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `${pb} is not a playbook in the ${view.source === 'head' ? 'commit' : 'project'}`, details: [] });
+    const target = resolveRun(templates, entry, playbooks);
+    if (target.error) {
+      add({ name: `Idempotence: ${entry}`, status: 'fail', summary: `${target.error}${view.source === 'head' ? ' (checked in the commit)' : ''}`, details: [] });
+      continue;
+    }
+    const pb = target.playbook!;
+    const template = target.template;
+    const title = template && (templates.length > 1 || entry !== pb) ? `${pb} with "${template.data.name}"` : pb;
+    if (!template) {
+      notRun.set(pb, target.skip!);
+      add({ name: `Idempotence: ${pb}`, status: 'skip', summary: target.skip!, details: [] });
       continue;
     }
     const results = [];
     let skip: string | undefined;
     for (let pass = 1; pass <= 2; pass++) {
-      const prep = await prepareUnattendedJob(env, pb, 900000 + pass, rev ?? '');
+      const prep = await prepareUnattendedJob(env, template, pb, 900000 + pass, rev ?? '');
       if (!prep.input) {
         skip = prep.skip;
         break;
       }
-      env.log(`\x1b[2m  … ${pb}: run ${pass} of 2\x1b[0m\n`);
+      env.log(`\x1b[2m  … ${title}: run ${pass} of 2\x1b[0m\n`);
       const jobDir = path.join(env.workDir, `idem-${pass}`);
       fs.rmSync(jobDir, { recursive: true, force: true });
       const r = await runJob({ engine: env.engine, input: prep.input, project, jobDir, cacheDir: env.cacheDir, container: env.container, secretValues: prep.secretValues, onOutput: () => undefined });
@@ -507,15 +548,19 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     if (!skip && results.every(r => r.status === 'successful') && !Object.keys(results[0].hosts).length) skip = 'no host in the inventory matched, so no task ran';
     if (skip) notRun.set(pb, skip);
     else if (!Object.keys(results[0].hosts).length) notRun.set(pb, 'the run stopped before any task');
-    else runs.set(pb, { ok: results.every(r => r.status === 'successful') });
-    if (skip) add({ name: `Idempotence: ${pb}`, status: 'skip', summary: skip, details: [] });
+    else {
+      const before = runs.get(pb);
+      const names = [...(before?.names ?? []), template.data.name];
+      runs.set(pb, { ok: (before?.ok ?? true) && results.every(r => r.status === 'successful'), names });
+    }
+    if (skip) add({ name: `Idempotence: ${title}`, status: 'skip', summary: skip, details: [] });
     else if (results[0].status !== 'successful')
-      add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10) });
-    else if (results[1].status !== 'successful') add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `second run ${results[1].status}`, details: [] });
+      add({ name: `Idempotence: ${title}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10) });
+    else if (results[1].status !== 'successful') add({ name: `Idempotence: ${title}`, status: 'fail', summary: `second run ${results[1].status}`, details: [] });
     else {
       const n = totalChanged(results[1].hosts);
       add({
-        name: `Idempotence: ${pb}`,
+        name: `Idempotence: ${title}`,
         status: n ? 'fail' : 'pass',
         summary: n ? `second run changed ${n} thing(s)` : `second run changed nothing (${Object.keys(results[1].hosts).join(', ')})`,
         details: results[1].changedTasks.map(c => `${c.host}: ${c.task}`),
@@ -530,7 +575,13 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   }
   const coverage = playbooks.map((playbook): PlaybookCoverage => {
     const run = runs.get(playbook);
-    if (run) return { playbook, level: run.ok ? 'run' : 'run-failed', note: run.note };
+    if (run) {
+      // With several templates, say which ones were not tried: "run" must not suggest that all were.
+      const others = templatesFor(templates, playbook).map(t => t.data.name);
+      const left = others.filter(n => !run.names?.includes(n));
+      const note = run.names && others.length > 1 ? `with ${run.names.join(', ')}${left.length ? `; not with ${left.join(', ')}` : ''}` : run.note;
+      return { playbook, level: run.ok ? 'run' : 'run-failed', note };
+    }
     const s = syntax.get(playbook);
     return { playbook, level: s === undefined ? 'none' : s ? 'syntax' : 'syntax-failed', note: notRun.get(playbook) };
   });

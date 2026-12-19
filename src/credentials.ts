@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CRED_TYPES, CredentialMeta, CustomEntry, FieldDef, contractHome, looksLikePrivateKey } from './credentialTypes';
-import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, jobTemplatePath, readJobTemplate, readJobTemplateChecked, readJsonChecked, updateJobTemplate, writeJson } from './project';
+import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, jobTemplates, renameInTemplates, toggleInTemplates, usedBy, readJsonChecked, writeJson } from './project';
 
 /**
  * Credential metadata (name, type, non-secret fields) lives in .awxdev/credentials.json so it can be
@@ -63,7 +63,7 @@ export class CredentialStore {
   }
 }
 
-type CredItem = { meta: CredentialMeta; attached: boolean; missingSecrets: boolean };
+type CredItem = { meta: CredentialMeta; attached: boolean; usedBy: string[]; missingSecrets: boolean };
 
 export class CredentialsProvider implements vscode.TreeDataProvider<CredItem | ErrorRow> {
   private emitter = new vscode.EventEmitter<void>();
@@ -85,7 +85,7 @@ export class CredentialsProvider implements vscode.TreeDataProvider<CredItem | E
           .filter(([, v]) => v)
           .map(([k, v]) => `- ${k}: \`${v}\``)
           .join('\n') +
-        `\n\n${c.attached ? 'Attached to the job template.' : 'Not attached. Use the link button to attach it to runs.'}`
+        `\n\n${c.attached ? `Used by: ${c.usedBy.join(', ')}` : 'Not attached. Use the link button to attach it to a job template.'}`
     );
     item.command = { command: 'awxDev.credentials.edit', title: 'Edit', arguments: [c] };
     return item;
@@ -95,10 +95,11 @@ export class CredentialsProvider implements vscode.TreeDataProvider<CredItem | E
     if (!root) return [];
     const problem = this.store.problem(root);
     if (problem) return [problem];
-    const jtError = readJobTemplateChecked(root).error;
-    const rows: (CredItem | ErrorRow)[] = jtError ? [{ error: jtError, file: jobTemplatePath(root) }] : [];
-    const attached = new Set(readJobTemplate(root).credentials);
-    return [...rows, ...this.store.list(root).map(meta => ({ meta, attached: attached.has(meta.name), missingSecrets: false }))];
+    const templates = jobTemplates(root);
+    return this.store.list(root).map(meta => {
+      const users = usedBy(templates, 'credentials', meta.name);
+      return { meta, attached: users.length > 0, usedBy: users, missingSecrets: false };
+    });
   }
 }
 
@@ -296,8 +297,7 @@ async function editCredential(store: CredentialStore, provider: CredentialsProvi
     return;
   }
   if (existing && existing.name !== meta.name) {
-    const jt = readJobTemplate(root);
-    if (jt.credentials.includes(existing.name)) updateJobTemplate(root, { credentials: jt.credentials.map(c => (c === existing.name ? meta.name : c)) });
+    await renameInTemplates(root, 'credentials', existing.name, meta.name);
   }
   provider.refresh();
   vscode.window.showInformationMessage(`Credential "${meta.name}" saved. Secrets are in VS Code secret storage.`);
@@ -320,16 +320,13 @@ export function registerCredentials(context: vscode.ExtensionContext, store: Cre
       } catch (e) {
         return vscode.window.showErrorMessage((e as Error).message);
       }
-      const jt = readJobTemplate(root);
-      if (jt.credentials.includes(c.meta.name)) updateJobTemplate(root, { credentials: jt.credentials.filter(n => n !== c.meta.name) });
+      await renameInTemplates(root, 'credentials', c.meta.name);
       provider.refresh();
     }),
-    vscode.commands.registerCommand('awxDev.credentials.toggleAttach', (c?: CredItem) => {
+    vscode.commands.registerCommand('awxDev.credentials.toggleAttach', async (c?: CredItem) => {
       const root = getProjectRoot();
       if (!c || !root) return;
-      const jt = readJobTemplate(root);
-      const list = jt.credentials.includes(c.meta.name) ? jt.credentials.filter(n => n !== c.meta.name) : [...jt.credentials, c.meta.name];
-      updateJobTemplate(root, { credentials: list });
+      await toggleInTemplates(root, 'credentials', c.meta.name);
       provider.refresh();
     })
   );

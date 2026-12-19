@@ -57,6 +57,9 @@ sync_reqs collection cache dest one.yml two.yml; echo "rc=$?"`);
   assert.deepEqual(have(), ['a', 'b', 'c']);
   assert.match(run({ AWXDEV_FORCE_REQS: '1' }), /INSTALL/);
   assert.match(run({ AWXDEV_IMAGE: 'img2' }), /INSTALL/);
+  assert.doesNotMatch(run(), /INSTALL/); // the other EE's archive is kept
+  for (const i of ['3', '4', '5']) run({ AWXDEV_IMAGE: `img${i}` });
+  assert.equal(fs.readdirSync(path.join(dir, 'cache')).length, 3);
   req('one.yml', 'a\n');
   assert.match(run({ AWXDEV_INSTALL_REQS: '0' }), /turned off/);
   assert.deepEqual(have(), []);

@@ -6,6 +6,7 @@ import { Injection } from './credentialTypes';
 export interface BuildInput {
   jobId: number;
   jobName: string;
+  jobTemplateId?: number;
   playbook: string; // project-relative, posix separators
   projectName: string;
   projectRevision: string;
@@ -59,7 +60,7 @@ export function controllerMetaVars(i: BuildInput): Record<string, unknown> {
   const base: Record<string, unknown> = {
     job_id: i.jobId,
     job_launch_type: i.launchType,
-    job_template_id: 1,
+    job_template_id: i.jobTemplateId ?? 1,
     job_template_name: i.jobName,
     user_id: 1,
     user_name: i.userName,
@@ -180,8 +181,9 @@ sync_reqs() { # kind cache dest file...
     c "== Project update: installing \${kind}s from $f"
     ansible-galaxy "$kind" install -r "/runner/project/$f" -p "$dest" --force || { e "Project update failed: $f"; return 1; }
   done
-  # Keep only the current archive. Failing to cache is not an error: the next run installs again.
-  ( shopt -s dotglob nullglob; rm -rf -- "$cache"/* ) 2>/dev/null
+  # Keep the two archives used last next to the new one: job templates can have different EEs.
+  # Failing to cache is not an error: the next run installs again.
+  ( shopt -s dotglob nullglob; n=0; for f in $(ls -t "$cache"); do case $f in *.tar) n=$((n+1)); [ $n -le 2 ] && continue;; esac; rm -rf -- "\${cache:?}/$f"; done ) 2>/dev/null
   tar -cf "$cache/$sum.$$.tmp" -C "$dest" . 2>/dev/null && mv -f "$cache/$sum.$$.tmp" "$tar" 2>/dev/null || c "== Could not cache the \${kind}s; they will be installed again next time"
   return 0
 }

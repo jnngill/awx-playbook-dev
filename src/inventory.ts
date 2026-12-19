@@ -3,15 +3,16 @@ import * as fs from 'fs';
 import * as path from 'path';
 import YAML from 'yaml';
 import * as M from './inventoryModel';
-import { getProjectRoot, readJobTemplate, ensureDir, readText, writeText } from './project';
+import { JobTemplate, getProjectRoot, jobTemplates, ensureDir, readText, writeText } from './project';
 
-export function inventoryFile(root: vscode.WorkspaceFolder): string {
-  const rel = readJobTemplate(root).inventory || '.awxdev/inventory.yml';
+/** Inventory file of a job template; without one, of the project's first template (the one the sidebar edits). */
+export function inventoryFile(root: vscode.WorkspaceFolder, jt = jobTemplates(root)[0].data): string {
+  const rel = jt.inventory || '.awxdev/inventory.yml';
   return path.isAbsolute(rel) ? rel : path.join(root.uri.fsPath, rel);
 }
 
-function load(root: vscode.WorkspaceFolder): { file: string; doc: YAML.Document } {
-  const file = inventoryFile(root);
+function load(root: vscode.WorkspaceFolder, jt?: JobTemplate): { file: string; doc: YAML.Document } {
+  const file = inventoryFile(root, jt);
   const text = readText(file) ?? M.EMPTY_INVENTORY;
   return { file, doc: M.parseInventory(text) };
 }
@@ -185,6 +186,6 @@ export function registerInventory(context: vscode.ExtensionContext): InventoryPr
   return provider;
 }
 
-export function loadInventoryDoc(root: vscode.WorkspaceFolder) {
-  return load(root).doc;
+export function loadInventoryDoc(root: vscode.WorkspaceFolder, jt?: JobTemplate) {
+  return load(root, jt).doc;
 }

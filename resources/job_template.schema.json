@@ -8,6 +8,10 @@
       "type": "string",
       "description": "Shown as awx_job_template_name and in notifications"
     },
+    "playbook": {
+      "type": "string",
+      "description": "Playbook this template runs (path in the project). Empty: any playbook no other template names."
+    },
     "job_type": {
       "enum": [
         "run",
@@ -65,7 +69,11 @@
     },
     "survey_enabled": {
       "type": "boolean",
-      "description": "Ask the questions in .awxdev/survey.json at launch"
+      "description": "Ask the questions in the survey file at launch"
+    },
+    "survey": {
+      "type": "string",
+      "description": "Survey file (path in the project). Empty: .awxdev/survey.json"
     },
     "project_source": {
       "enum": [

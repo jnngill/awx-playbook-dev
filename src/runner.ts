@@ -12,19 +12,21 @@ import { BuildInput, maskSecrets } from './jobBuilder';
 import { LOCAL_ENGINE, devContainerImage, inDevContainer, keyHome } from './hostEnv';
 import { ProjectSource, stopLocalJob, execText as coreExec, gitInfo, repoPrefix, runJob, snapshotProject } from './core';
 import { JobResult, hostTable, summarizeStats } from './jobTypes';
-import { JobTemplate, ensureDir, getProjectRoot, jobTemplatePath, readJobTemplate, updateJobTemplate, JOB_TEMPLATE_HEADER, DEFAULT_JOB_TEMPLATE } from './project';
+import { JobTemplate, currentTemplate, ensureDir, getProjectRoot, jobTemplates, pickTemplate, JOB_TEMPLATE_HEADER, DEFAULT_JOB_TEMPLATE } from './project';
+import { TemplateFile, templatesFor } from './templates';
 import { inventoryFile, loadInventoryDoc } from './inventory';
 import { allGroups, allHosts } from './inventoryModel';
 import { isPlaybookText } from './lint';
 import { loadSurvey, promptSurvey } from './surveyUi';
 import { saveDirtyConfig } from './watch';
-import { readJobTemplateChecked } from './project';
 import { SurveySpec, redactAnswers } from './survey';
 
 export interface JobRecord extends JobResult {
   root: string;
   playbookFsPath: string;
   overrides: Partial<JobTemplate>;
+  /** Template file; jobs from before 0.8 have none and used the default. */
+  template?: string;
 }
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -69,8 +71,13 @@ export async function requireEngine(): Promise<string | undefined> {
 }
 
 export function effectiveImage(root: vscode.WorkspaceFolder, jt?: JobTemplate): string {
-  const t = jt ?? readJobTemplate(root);
-  return t.execution_environment || vscode.workspace.getConfiguration('awxDev').get<string>('executionEnvironment.image', 'quay.io/ansible/awx-ee:latest');
+  const t = jt ?? currentTemplate(root).data;
+  return t.execution_environment || defaultImage();
+}
+
+/** EE for job templates that name none. */
+export function defaultImage(): string {
+  return vscode.workspace.getConfiguration('awxDev').get<string>('executionEnvironment.image', 'quay.io/ansible/awx-ee:latest');
 }
 
 function rootKey(root: vscode.WorkspaceFolder) {
@@ -145,9 +152,11 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const item = new vscode.TreeItem(`#${j.id} ${j.playbook}`);
     item.iconPath = new vscode.ThemeIcon(icon, new vscode.ThemeColor(color));
     const dur = j.finished ? ` · ${Math.round((Date.parse(j.finished) - Date.parse(j.started)) / 1000)}s` : '';
-    item.description = `${j.status}${j.jobType === 'check' ? ' (check)' : ''}${dur}`;
+    const root = getProjectRoot();
+    const several = !!root && jobTemplates(root).length > 1;
+    item.description = `${several ? `${j.name} · ` : ''}${j.status}${j.jobType === 'check' ? ' (check)' : ''}${dur}`;
     item.tooltip = new vscode.MarkdownString(
-      `**Job #${j.id}** ${j.status}\n\n- Playbook: \`${j.playbook}\`\n- EE: \`${j.image}\`\n- Started: ${new Date(j.started).toLocaleString()}\n- Credentials: ${j.credentials.join(', ') || 'none'}${j.limit ? `\n- Limit: \`${j.limit}\`` : ''}\n\n\`\`\`\n${hostTable(j)}\n\`\`\``
+      `**Job #${j.id}** ${j.status}\n\n- Job template: ${j.name}\n- Playbook: \`${j.playbook}\`\n- EE: \`${j.image}\`\n- Started: ${new Date(j.started).toLocaleString()}\n- Credentials: ${j.credentials.join(', ') || 'none'}${j.limit ? `\n- Limit: \`${j.limit}\`` : ''}\n\n\`\`\`\n${hostTable(j)}\n\`\`\``
     );
     item.contextValue = j.status === 'running' ? 'jobRunning' : 'job';
     item.command = { command: 'awxDev.jobs.open', title: 'Open', arguments: [j] };
@@ -174,7 +183,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
   }
 
   // ---- launch ----
-  async launch(resource?: vscode.Uri, prompt = false, relaunch?: JobRecord, opts: { idempotence?: boolean } = {}) {
+  async launch(resource?: vscode.Uri, prompt = false, relaunch?: JobRecord, opts: { idempotence?: boolean; template?: string } = {}) {
     if (this.running) {
       vscode.window.showWarningMessage('A job is already running. Cancel it first.');
       return;
@@ -201,14 +210,17 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
 
     // Run with exactly what is in the editors: save edited .awxdev / requirements / inventory files first.
     const savedConfig = await saveDirtyConfig();
-    const jtc = readJobTemplateChecked(root);
-    const broken = jtc.error ? { error: jtc.error, file: jobTemplatePath(root) } : this.creds.problem(root) ?? this.notifiers.problem(root);
+    const templates = jobTemplates(root);
+    const bad = templates.find(t => t.error);
+    const broken = bad ? { error: bad.error!, file: path.join(root.uri.fsPath, bad.file) } : this.creds.problem(root) ?? this.notifiers.problem(root);
     if (broken) {
       const pick = await vscode.window.showErrorMessage(`Cannot run: ${broken.error}`, 'Open File');
       if (pick) vscode.window.showTextDocument(vscode.Uri.file(broken.file));
       return;
     }
-    let jt = jtc.data;
+    const template = await this.chooseTemplate(root, templates, rel, relaunch ? relaunch.template ?? templates[0].file : opts.template);
+    if (!template) return;
+    let jt = template.data;
     let overrides: Partial<JobTemplate> = relaunch?.overrides ?? {};
     if (prompt) {
       const o = await this.promptOnLaunch(root, jt);
@@ -221,10 +233,10 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     let survey: SurveySpec | undefined;
     const surveyPasswords: string[] = [];
     if (jt.survey_enabled) {
-      const loaded = loadSurvey(root);
+      const loaded = loadSurvey(root, jt);
       if (!loaded.spec) {
         const pick = await vscode.window.showErrorMessage(loaded.error!, 'Edit Survey');
-        if (pick) vscode.commands.executeCommand('awxDev.editSurvey');
+        if (pick) vscode.commands.executeCommand('awxDev.editSurvey', template);
         return;
       }
       survey = loaded.spec;
@@ -267,7 +279,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     }
 
     // inventory
-    const invFile = inventoryFile(root);
+    const invFile = inventoryFile(root, jt);
     let inventoryText = 'all: {}\n';
     if (fs.existsSync(invFile)) inventoryText = fs.readFileSync(invFile, 'utf8');
     else {
@@ -303,6 +315,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     const input: BuildInput = {
       jobId,
       jobName: jt.name,
+      jobTemplateId: template.id,
       playbook: rel,
       projectName: root.name,
       projectRevision: revision,
@@ -443,6 +456,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
         root: root.uri.toString(),
         playbookFsPath: playbookUri.fsPath,
         overrides,
+        template: template.file,
       };
       await this.saveRecord(root, record);
       this.status.text = `$(sync~spin) AWX job #${id}`;
@@ -506,6 +520,20 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
     else if (done.status !== 'canceled') vscode.window.showErrorMessage(msg, 'Show Output').then(p => p && term.show());
   }
 
+  /** The template for a playbook: the one that names it, or a question when there is a choice. */
+  private async chooseTemplate(root: vscode.WorkspaceFolder, all: TemplateFile[], playbook: string, file?: string): Promise<TemplateFile | undefined> {
+    if (file) {
+      const t = all.find(x => x.file === file);
+      if (!t) vscode.window.showErrorMessage(`The job template ${file} no longer exists.`);
+      return t;
+    }
+    const found = templatesFor(all, playbook);
+    if (found.length) return pickTemplate(root, `Run ${playbook} with which job template?`, found);
+    const pick = await vscode.window.showWarningMessage(`No job template runs ${playbook}: each one names another playbook.`, 'New Job Template', 'Use Another Template');
+    if (pick === 'New Job Template') vscode.commands.executeCommand('awxDev.templates.add', playbook);
+    return pick === 'Use Another Template' ? pickTemplate(root, `Run ${playbook} with which job template?`, all) : undefined;
+  }
+
   private async playbookInCommit(root: string, rel: string): Promise<boolean> {
     try {
       const prefix = await repoPrefix(root);
@@ -540,7 +568,7 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
 
     let hint = '';
     try {
-      const doc = loadInventoryDoc(root);
+      const doc = loadInventoryDoc(root, jt);
       hint = `groups: ${allGroups(doc).join(', ')} · hosts: ${allHosts(doc).slice(0, 10).join(', ')}`;
     } catch {
       /* ignore */
@@ -581,13 +609,13 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
   }
 }
 
-export async function openJobTemplate(root: vscode.WorkspaceFolder) {
-  const file = jobTemplatePath(root);
+export async function openJobTemplate(root: vscode.WorkspaceFolder, template?: TemplateFile) {
+  const t = template?.file ? template : await pickTemplate(root, 'Open which job template?');
+  if (!t) return;
+  const file = path.join(root.uri.fsPath, t.file);
   if (!fs.existsSync(file)) {
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, JOB_TEMPLATE_HEADER + YAML.stringify(DEFAULT_JOB_TEMPLATE), 'utf8');
   }
   await vscode.window.showTextDocument(vscode.Uri.file(file));
 }
-
-export { updateJobTemplate };

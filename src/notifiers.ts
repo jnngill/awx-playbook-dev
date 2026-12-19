@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as nodemailer from 'nodemailer';
-import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, readJobTemplate, readJsonChecked, updateJobTemplate, writeJson } from './project';
+import { ErrorRow, awxdevPath, errorTreeItem, getProjectRoot, hostFolderUri, isErrorRow, jobTemplates, renameInTemplates, toggleInTemplates, usedBy, readJsonChecked, writeJson } from './project';
 import { JobResult, NotifierMeta, NotifyEvent, defaultMessage, eventFor, hostTable, webhookBody } from './jobTypes';
 import { inDevContainer, sendError } from './hostEnv';
 
@@ -174,7 +174,7 @@ export async function notifyJob(store: NotifierStore, root: vscode.WorkspaceFold
   }
 }
 
-type Item = { meta: NotifierMeta; attached: boolean };
+type Item = { meta: NotifierMeta; attached: boolean; usedBy: string[] };
 
 class NotifiersProvider implements vscode.TreeDataProvider<Item | ErrorRow> {
   private emitter = new vscode.EventEmitter<void>();
@@ -188,6 +188,7 @@ class NotifiersProvider implements vscode.TreeDataProvider<Item | ErrorRow> {
     const item = new vscode.TreeItem(i.meta.name);
     item.description = `${TYPES[i.meta.type].label} · on ${i.meta.events.join(', ') || 'nothing'}${i.attached ? ' · attached' : ''}`;
     item.iconPath = new vscode.ThemeIcon(i.attached ? 'pass-filled' : TYPES[i.meta.type].icon);
+    item.tooltip = i.attached ? `Used by: ${i.usedBy.join(', ')}` : 'Not attached. Use the link button to attach it to a job template.';
     item.contextValue = 'notifier';
     item.command = { command: 'awxDev.notifiers.edit', title: 'Edit', arguments: [i] };
     return item;
@@ -197,8 +198,11 @@ class NotifiersProvider implements vscode.TreeDataProvider<Item | ErrorRow> {
     if (!root) return [];
     const problem = this.store.problem(root);
     if (problem) return [problem];
-    const attached = new Set(readJobTemplate(root).notifiers);
-    return this.store.list(root).map(meta => ({ meta, attached: attached.has(meta.name) }));
+    const templates = jobTemplates(root);
+    return this.store.list(root).map(meta => {
+      const users = usedBy(templates, 'notifiers', meta.name);
+      return { meta, attached: users.length > 0, usedBy: users };
+    });
   }
 }
 
@@ -268,8 +272,7 @@ async function editNotifier(store: NotifierStore, provider: NotifiersProvider, e
     return;
   }
   if (existing && existing.name !== meta.name) {
-    const jt = readJobTemplate(root);
-    if (jt.notifiers.includes(existing.name)) updateJobTemplate(root, { notifiers: jt.notifiers.map(n => (n === existing.name ? meta.name : n)) });
+    await renameInTemplates(root, 'notifiers', existing.name, meta.name);
   }
   provider.refresh();
 }
@@ -290,15 +293,13 @@ export function registerNotifiers(context: vscode.ExtensionContext, store: Notif
       } catch (e) {
         return vscode.window.showErrorMessage((e as Error).message);
       }
-      const jt = readJobTemplate(root);
-      if (jt.notifiers.includes(i.meta.name)) updateJobTemplate(root, { notifiers: jt.notifiers.filter(n => n !== i.meta.name) });
+      await renameInTemplates(root, 'notifiers', i.meta.name);
       provider.refresh();
     }),
-    vscode.commands.registerCommand('awxDev.notifiers.toggleAttach', (i?: Item) => {
+    vscode.commands.registerCommand('awxDev.notifiers.toggleAttach', async (i?: Item) => {
       const root = getProjectRoot();
       if (!i || !root) return;
-      const jt = readJobTemplate(root);
-      updateJobTemplate(root, { notifiers: jt.notifiers.includes(i.meta.name) ? jt.notifiers.filter(n => n !== i.meta.name) : [...jt.notifiers, i.meta.name] });
+      await toggleInTemplates(root, 'notifiers', i.meta.name);
       provider.refresh();
     }),
     vscode.commands.registerCommand('awxDev.notifiers.test', async (i?: Item) => {
