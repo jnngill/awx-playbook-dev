@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkConfig, configKind } from '../src/configCheck';
 import { hookBody } from '../src/hook';
+import { prepareUnattendedJob, PreflightEnv } from '../src/preflight';
 import { loadTemplates, resolveRun, slugFor, templatesFor } from '../src/templates';
 
 const files: Record<string, string> = {
@@ -54,4 +55,12 @@ test('templates: file kinds, checks, file names and hook', () => {
   assert.match(msgs('playbook: ../x.yml\n'), /inside the project/);
   assert.equal(slugFor('Deploy: Prod!', ['deploy-prod.yml']), 'deploy-prod-2');
   assert.match(hookBody('', 'img'), /--default-image "img"/);
+});
+
+test('templates: a preflight run looks like a normal run of the template', async () => {
+  const stage = list.find(t => t.data.name === 'Deploy stage')!;
+  const env = { root: process.cwd(), image: 'img', hostKeyChecking: false, userName: 'u', getSecrets: async () => ({}) } as unknown as PreflightEnv;
+  const { input } = await prepareUnattendedJob(env, stage, 'deploy.yml', 1, '');
+  assert.equal(input?.jobName, 'Deploy stage');
+  assert.equal(input?.jobTemplateId, stage.id);
 });

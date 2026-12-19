@@ -2,7 +2,7 @@
   "name": "awx-playbook-dev",
   "displayName": "AWX / AAP Playbook Developer",
   "description": "Develop Ansible playbooks targeted at AWX and Ansible Automation Platform 2.7+: simple inventory, credentials and notifiers, and test runs inside a real execution environment container using ansible-runner, the same way the controller runs jobs.",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "publisher": "local-dev",
   "license": "MIT",
   "engines": {

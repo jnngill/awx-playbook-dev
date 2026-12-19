@@ -242,7 +242,7 @@ export async function prepareUnattendedJob(env: PreflightEnv, template: Template
     secretValues,
     input: {
       jobId,
-      jobName: `${jt.name} (preflight)`,
+      jobName: jt.name,
       jobTemplateId: template.id,
       playbook,
       projectName: path.basename(root),
