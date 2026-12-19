@@ -1,7 +1,7 @@
 // awxdev-preflight: "ready to push" checks from a terminal, CI, or the git pre-push hook.
 //   node awxdev-preflight.js [--project DIR] [--source head|tracked|workspace] [--rev REV]
 //                            [--image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]
-// Exit code 0 = ready to push, 1 = not ready, 2 = usage / setup error.
+// Exit code 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = usage / setup error.
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -32,7 +32,7 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<number> {
   if (flag('help') || flag('h')) {
-    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]\nExit 0 = ready to push, 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
+    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]\nExit 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
     return 0;
   }
   if (process.env.AWXDEV_SKIP_PREFLIGHT === '1') {
@@ -112,7 +112,7 @@ async function main(): Promise<number> {
     );
     reports.push(report);
     allOk &&= report.ok;
-    log(`\n\x1b[1m${report.ok ? '\x1b[32m' : '\x1b[31m'}${reportSummary(report)}\x1b[0m\n`);
+    log(`\n\x1b[1m${!report.ok ? '\x1b[31m' : report.complete ? '\x1b[32m' : '\x1b[33m'}${reportSummary(report)}\x1b[0m\n`);
   }
   if (json) console.log(JSON.stringify(reports.length === 1 ? reports[0] : reports, null, 2));
   if (!allOk && flag('hook')) log('\nPush blocked by the AWX preflight. Fix the problems above, or push anyway with: git push --no-verify\n');

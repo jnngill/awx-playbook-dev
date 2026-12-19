@@ -84,7 +84,8 @@ export class PreflightUi {
           root: root.uri.fsPath,
           engine,
           image,
-          cacheDir: path.join(storage, 'cache', key),
+          // Not shared with normal jobs: a preflight may rebuild it while a job is running.
+          cacheDir: path.join(storage, 'preflight', key, 'cache'),
           workDir: path.join(storage, 'preflight', key),
           container: {
             pull: cfg.get('executionEnvironment.pull', 'missing'),
@@ -125,10 +126,11 @@ export class PreflightUi {
     for (const [f, list] of byFile) this.diags.set(vscode.Uri.file(f), list.filter(d => d.source !== 'awx-config'));
 
     const summary = reportSummary(report);
-    log(`\n\x1b[1m${report.ok ? '\x1b[32m' : '\x1b[31m'}${summary}\x1b[0m\n`);
-    this.status.text = report.ok ? '$(pass) Ready to push' : '$(error) Not ready to push';
+    log(`\n\x1b[1m${!report.ok ? '\x1b[31m' : report.complete ? '\x1b[32m' : '\x1b[33m'}${summary}\x1b[0m\n`);
+    this.status.text = !report.ok ? '$(error) Not ready to push' : report.complete ? '$(pass) Ready to push' : '$(warning) Not fully tested';
     this.status.tooltip = `${summary}\nClick to run the AWX preflight again`;
-    if (report.ok) vscode.window.showInformationMessage(`AWX preflight: ${summary}`);
+    if (report.ok && report.complete) vscode.window.showInformationMessage(`AWX preflight: ${summary}`);
+    else if (report.ok) vscode.window.showWarningMessage(`AWX preflight: ${summary}`, 'Show Report').then(p => p && term.show());
     else vscode.window.showErrorMessage(`AWX preflight: ${summary}`, 'Show Report').then(p => p && term.show());
     return report;
   }

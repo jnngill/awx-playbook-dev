@@ -152,34 +152,37 @@ python3 -c 'import ansible_runner, importlib.metadata as m; print("ansible-runne
 
 [ -f "$P/galaxy.env" ] && . "$P/galaxy.env"
 
-sync_reqs() { # kind file dest
-  local kind=$1 file=$2 dest=$3
-  [ -f "/runner/project/$file" ] || return 0
+sync_reqs() { # kind cache dest file...
+  local kind=$1 cache=$2 dest=$3; shift 3
+  local f sum tar files=()
+  for f in "$@"; do [ -f "/runner/project/$f" ] && files+=("$f"); done
+  # dest is inside this container, so it starts empty: a \${kind} removed from the requirements is gone, as in AWX.
   mkdir -p "$dest"
-  local sum marker
-  sum=$( { cat "/runner/project/$file"; echo "$AWXDEV_IMAGE"; } | sha256sum | cut -d' ' -f1)
-  marker="$dest/.awxdev-$(echo "$file" | tr '/.' '__').sha256"
-  if [ "\${AWXDEV_FORCE_REQS:-0}" != 1 ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$sum" ]; then
-    c "== Project update: $file unchanged, using cached \${kind}s"
+  [ \${#files[@]} -gt 0 ] || return 0
+  # The cache is one archive named after everything that decides its content. Installing straight into the
+  # mounted cache folder fails on Windows and macOS hosts, where ansible-galaxy may not chmod files.
+  sum=$( { echo "$AWXDEV_IMAGE"; for f in "\${files[@]}"; do echo "== $f"; cat "/runner/project/$f"; done; } | sha256sum | cut -d' ' -f1)
+  tar="$cache/$sum.tar"
+  if [ "\${AWXDEV_FORCE_REQS:-0}" != 1 ] && [ -f "$tar" ] && tar --no-same-owner -xf "$tar" -C "$dest" 2>/dev/null; then
+    c "== Project update: \${files[*]} unchanged, using cached \${kind}s"
     return 0
   fi
-  c "== Project update: installing \${kind}s from $file"
-  if [ "$kind" = collection ]; then
-    ansible-galaxy collection install -r "/runner/project/$file" -p "$dest" --force || return 1
-  else
-    ansible-galaxy role install -r "/runner/project/$file" -p "$dest" --force || return 1
+  if [ "\${AWXDEV_INSTALL_REQS:-1}" != 1 ]; then
+    c "== Project update: \${files[*]} not installed (installing requirements is turned off)"
+    return 0
   fi
-  echo "$sum" > "$marker"
+  for f in "\${files[@]}"; do
+    c "== Project update: installing \${kind}s from $f"
+    ansible-galaxy "$kind" install -r "/runner/project/$f" -p "$dest" --force || { e "Project update failed: $f"; return 1; }
+  done
+  # Keep only the current archive. Failing to cache is not an error: the next run installs again.
+  ( shopt -s dotglob nullglob; rm -rf -- "$cache"/* ) 2>/dev/null
+  tar -cf "$cache/$sum.$$.tmp" -C "$dest" . 2>/dev/null && mv -f "$cache/$sum.$$.tmp" "$tar" 2>/dev/null || c "== Could not cache the \${kind}s; they will be installed again next time"
+  return 0
 }
 
-if [ "\${AWXDEV_INSTALL_REQS:-1}" = 1 ]; then
-  for f in collections/requirements.yml collections/requirements.yaml; do
-    sync_reqs collection "$f" /runner/requirements_collections || { e "Project update failed: $f"; exit 3; }
-  done
-  for f in roles/requirements.yml roles/requirements.yaml; do
-    sync_reqs role "$f" /runner/requirements_roles || { e "Project update failed: $f"; exit 3; }
-  done
-fi
+sync_reqs collection /cache/collections /runner/requirements_collections collections/requirements.yml collections/requirements.yaml || exit 3
+sync_reqs role /cache/roles /runner/requirements_roles roles/requirements.yml roles/requirements.yaml || exit 3
 
 if [ "\${AWXDEV_MODE:-run}" = preflight ]; then
   # Syntax-check every playbook (and optionally ansible-lint them) the way the EE resolves them.
@@ -254,8 +257,8 @@ export function buildContainerArgs(i: BuildInput, p: ContainerPaths, o: Containe
     ...v(p.privateDir, '/input/private', true),
     ...(p.projectTar ? v(p.projectTar, '/input/project.tar', true) : v(p.projectDir!, '/input/project', true)),
     ...v(p.outputDir, '/output', false),
-    ...v(p.collectionsCache, '/runner/requirements_collections', false),
-    ...v(p.rolesCache, '/runner/requirements_roles', false),
+    ...v(p.collectionsCache, '/cache/collections', false),
+    ...v(p.rolesCache, '/cache/roles', false),
     ...o.extraArgs,
     i.image,
     '/input/private/entry.sh',

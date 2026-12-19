@@ -34,7 +34,7 @@ Output streams to a terminal named `AWX Job #N` (Ctrl+C cancels). The **Jobs** v
 |---|---|
 | Job runs `ansible-runner` in the EE image | Same: `podman/docker run <EE> … ansible-runner run /runner -p <playbook>` |
 | Project copied into the job's private data dir | Workspace mounted read-only and copied in; your files are never modified, `.git` and `.awxdev` are left out |
-| Project update installs `collections/requirements.yml`, `roles/requirements.yml` | Installed into `/runner/requirements_collections` / `requirements_roles` before the run, cached until the file or EE changes (**AWX: Reinstall Project Requirements on Next Run** forces it) |
+| Project update installs `collections/requirements.yml`, `roles/requirements.yml` | Installed into `/runner/requirements_collections` / `requirements_roles` before the run. Each job gets exactly what the files list; the result is cached until they or the EE change (**AWX: Reinstall Project Requirements on Next Run** forces it) |
 | Galaxy / Automation Hub credentials on the organization | *Ansible Galaxy / Automation Hub API Token* credential, used only for the requirements install |
 | Machine credential: `-u`, `--ask-pass`, `--ask-become-pass`, key in ssh-agent, answers via pexpect | Same, through ansible-runner's `env/passwords`, `env/ssh_key`, `env/cmdline` |
 | Vault credential (`--vault-id id@prompt`) | Same, several vault credentials allowed if their vault IDs differ |
@@ -130,8 +130,11 @@ The goal: a playbook that passes here runs the first time in AWX / AAP.
 3. **AWX compatibility** of every playbook and role task file.
 4. **Syntax check in the EE**: after the project update (requirements), `ansible-playbook --syntax-check` for every playbook inside the execution environment, so missing roles, collections, modules and files are caught. `ansible-lint` runs too if the EE has it.
 5. **Idempotence** for the playbooks listed under `idempotence:`. Each runs twice with the job template's credentials, inventory and survey defaults, and the second run must change nothing. **These runs change the hosts in the inventory.**
+6. **Playbooks run**: lists every playbook as run, syntax only, failed or excluded.
 
-Results go to a terminal and the Problems panel (`awx-preflight`, `ansible-lint`); the status bar shows **Ready to push** / **Not ready to push**. **AWX: Run Playbook and Verify Idempotence** does the two-run check for one playbook (editor "…" menu).
+The result is **READY TO PUSH** only if every playbook really ran. If nothing failed but some playbooks were only syntax-checked, or a run was skipped (missing credentials, no matching host), it is **CHECKS PASSED, NOT FULLY TESTED**. That doesn't block a push unless `strict: true`.
+
+Results go to a terminal and the Problems panel (`awx-preflight`, `ansible-lint`); the status bar shows **Ready to push** / **Not fully tested** / **Not ready to push**. **AWX: Run Playbook and Verify Idempotence** does the two-run check for one playbook (editor "…" menu).
 
 ### Pre-push hook and command line
 **AWX: Install Git Pre-push Hook** makes `git push` run the preflight on the commits being pushed and block the push when it fails (`git push --no-verify` skips it once; `AWXDEV_SKIP_PREFLIGHT=1` too). The hook needs `node` on PATH and uses the same container engine.
@@ -142,7 +145,7 @@ The same checks run anywhere, for example in CI:
 node .git/hooks/awxdev-preflight.js --project . --source head
 ```
 
-Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>`, `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too), `--json`. Exit code 0 = ready, 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
+Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>`, `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip.
 
 ## Live updates
 

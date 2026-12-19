@@ -34,10 +34,11 @@ syntax_check: true        # ansible-playbook --syntax-check of every playbook in
 ansible_lint: auto        # auto: run if the EE has ansible-lint | on: required, failures block | off
 # Playbooks to run twice with the job template's credentials, inventory and survey defaults.
 # The second run must report no changes. These runs DO change the hosts in the inventory.
+# Playbooks not listed here are only syntax-checked, and the result says so.
 idempotence: []
 #  - site.yml
 exclude: []               # playbooks (project-relative paths) to skip
-strict: false             # true: warnings (e.g. uncommitted changes) also block the push
+strict: false             # true: warnings (uncommitted changes, playbooks that were not run) also block the push
 `;
 
 export function parsePreflightConfig(text: string | undefined): { config: PreflightConfig; error?: string } {
@@ -73,8 +74,21 @@ export interface CheckResult {
   details: string[];
 }
 
+/** How far a playbook was tested: really run, run but failed, only syntax-checked, or not at all. */
+export type CoverageLevel = 'run' | 'run-failed' | 'syntax' | 'syntax-failed' | 'none';
+
+export interface PlaybookCoverage {
+  playbook: string;
+  level: CoverageLevel;
+  note?: string;
+}
+
 export interface PreflightReport {
+  /** No check failed. This alone does not mean the playbooks were run: see complete. */
   ok: boolean;
+  /** Every playbook was really run in the EE. */
+  complete: boolean;
+  coverage: PlaybookCoverage[];
   source: ProjectSource;
   rev?: string;
   playbooks: string[];
@@ -245,6 +259,56 @@ export async function prepareUnattendedJob(env: PreflightEnv, playbook: string, 
   };
 }
 
+/** Playbooks that run as part of `start` through static import_playbook (templated paths are ignored). */
+export async function importedPlaybooks(view: ProjectView, start: string): Promise<string[]> {
+  const seen = new Set<string>([start]);
+  const queue = [start];
+  while (queue.length) {
+    const pb = queue.shift()!;
+    let plays: unknown;
+    try {
+      plays = YAML.parse((await view.read(pb)) ?? '', { logLevel: 'silent' });
+    } catch {
+      continue;
+    }
+    for (const play of Array.isArray(plays) ? plays : []) {
+      // With tags or a condition the import may not have run, so it does not count.
+      if (!play || typeof play !== 'object' || 'when' in play) continue;
+      const ref = play['ansible.builtin.import_playbook'] ?? play.import_playbook;
+      if (typeof ref !== 'string' || ref.includes('{{')) continue;
+      const file = path.posix.normalize(path.posix.join(path.posix.dirname(pb), ref.trim()));
+      if (!seen.has(file)) {
+        seen.add(file);
+        queue.push(file);
+      }
+    }
+  }
+  seen.delete(start);
+  return [...seen];
+}
+
+const LEVEL_TEXT: Record<CoverageLevel, string> = {
+  run: 'run',
+  'run-failed': 'run, failed',
+  syntax: 'syntax only, not run',
+  'syntax-failed': 'syntax check failed, not run',
+  none: 'not tested',
+};
+
+export function coverageCheck(coverage: PlaybookCoverage[], excluded: string[], strict: boolean): CheckResult {
+  const ran = coverage.filter(c => c.level === 'run').length;
+  const complete = ran === coverage.length;
+  return {
+    name: 'Playbooks run',
+    status: complete ? 'pass' : strict ? 'fail' : 'warn',
+    summary: `${ran} of ${coverage.length} playbook(s) ran successfully in the EE${coverage.some(c => c.level === 'syntax' && !c.note) ? '; list playbooks under idempotence: in preflight.yml to run them' : ''}`,
+    details: [
+      ...coverage.map(c => `${c.playbook}: ${LEVEL_TEXT[c.level]}${c.note ? ` (${c.note})` : ''}`),
+      ...excluded.map(f => `${f}: excluded in preflight.yml`),
+    ],
+  };
+}
+
 export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Promise<PreflightReport> {
   const checks: CheckResult[] = [];
   const diagnostics: PreflightDiagnostic[] = [];
@@ -255,6 +319,9 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     for (const d of c.details.slice(0, 25)) env.log(`    ${d}\n`);
     if (c.details.length > 25) env.log(`    … ${c.details.length - 25} more\n`);
   };
+  const syntax = new Map<string, boolean>(); // playbook -> syntax check passed
+  const runs = new Map<string, { ok: boolean; note?: string }>(); // playbooks that were really run
+  const notRun = new Map<string, string>(); // asked for in idempotence:, but could not run
   const warnOrFail = (warn: boolean): CheckStatus => (warn ? (cfg.strict ? 'fail' : 'warn') : 'pass');
 
   // 1. git: what will actually be pushed
@@ -265,14 +332,14 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   if (!git.isRepo) {
     if (source !== 'workspace') {
       add({ name: 'Git', status: 'fail', summary: 'not a git repository. AWX syncs projects from git; run "git init" and commit, or set source: workspace.', details: [] });
-      return { ok: false, source, playbooks: [], checks, diagnostics };
+      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics };
     }
     add({ name: 'Git', status: warnOrFail(true), summary: 'not a git repository; AWX syncs projects from git', details: [] });
     view = workspaceView(env.root);
   } else {
     if (source === 'head' && !git.head) {
       add({ name: 'Git', status: 'fail', summary: 'no commits yet; commit the project first', details: [] });
-      return { ok: false, source, playbooks: [], checks, diagnostics };
+      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics };
     }
     view = source === 'workspace' ? workspaceView(env.root) : await gitView(env.root, source, env.rev ?? 'HEAD');
     rev = view.rev;
@@ -390,6 +457,7 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       let failed = 0;
       playbooks.forEach((pb, i) => {
         const rc = Number(readIf(path.join(out, `syntax-${i + 1}.rc`)) ?? '1');
+        syntax.set(pb, rc === 0);
         if (rc !== 0) {
           failed++;
           const d = parseSyntaxError(readIf(path.join(out, `syntax-${i + 1}.log`)) ?? '', pb);
@@ -435,6 +503,10 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       results.push(r);
       if (r.status !== 'successful') break;
     }
+    if (!skip && results.every(r => r.status === 'successful') && !Object.keys(results[0].hosts).length) skip = 'no host in the inventory matched, so no task ran';
+    if (skip) notRun.set(pb, skip);
+    else if (!Object.keys(results[0].hosts).length) notRun.set(pb, 'the run stopped before any task');
+    else runs.set(pb, { ok: results.every(r => r.status === 'successful') });
     if (skip) add({ name: `Idempotence: ${pb}`, status: 'skip', summary: skip, details: [] });
     else if (results[0].status !== 'successful')
       add({ name: `Idempotence: ${pb}`, status: 'fail', summary: `first run ${results[0].status}`, details: results[0].transcript.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').filter(l => /fatal|FAILED|ERROR|unreachable/i.test(l)).slice(-10) });
@@ -450,11 +522,29 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     }
   }
 
+  // 6. what was really run, so that "ready" never hides an untested playbook
+  for (const [pb, r] of [...runs]) {
+    if (!r.ok) continue;
+    for (const f of await importedPlaybooks(view, pb)) if (!runs.has(f)) runs.set(f, { ok: true, note: `imported by ${pb}` });
+  }
+  const coverage = playbooks.map((playbook): PlaybookCoverage => {
+    const run = runs.get(playbook);
+    if (run) return { playbook, level: run.ok ? 'run' : 'run-failed', note: run.note };
+    const s = syntax.get(playbook);
+    return { playbook, level: s === undefined ? 'none' : s ? 'syntax' : 'syntax-failed', note: notRun.get(playbook) };
+  });
+  if (playbooks.length) {
+    const files = await view.files();
+    add(coverageCheck(coverage, cfg.exclude.filter(f => files.includes(f)), cfg.strict));
+  }
+
   const ok = !checks.some(c => c.status === 'fail');
-  return { ok, source: view.source, rev, playbooks, checks, diagnostics };
+  return { ok, complete: coverage.length > 0 && coverage.every(c => c.level === 'run'), coverage, source: view.source, rev, playbooks, checks, diagnostics };
 }
 
 export function reportSummary(r: PreflightReport): string {
   const count = (s: CheckStatus) => r.checks.filter(c => c.status === s).length;
-  return `${r.ok ? 'READY TO PUSH' : 'NOT READY'}: ${count('pass')} passed, ${count('warn')} warning(s), ${count('fail')} failed, ${count('skip')} skipped`;
+  const ran = r.coverage.filter(c => c.level === 'run').length;
+  const verdict = !r.ok ? 'NOT READY' : r.complete ? 'READY TO PUSH' : `CHECKS PASSED, NOT FULLY TESTED (${ran} of ${r.playbooks.length} playbooks run)`;
+  return `${verdict}: ${count('pass')} passed, ${count('warn')} warning(s), ${count('fail')} failed, ${count('skip')} skipped`;
 }
