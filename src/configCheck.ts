@@ -1,4 +1,5 @@
 // Problems in the .awxdev files, shown live while editing. Pure module (no vscode).
+import { ruleProblem } from './advice';
 import YAML from 'yaml';
 import { CRED_TYPES, looksLikePrivateKey } from './credentialTypes';
 import { validateSpec } from './survey';
@@ -111,6 +112,17 @@ export function checkConfig(kind: ConfigKind, text: string, ctx: ConfigContext):
     if (c.idempotence !== undefined && c.idempotence !== null && !Array.isArray(c.idempotence)) out.push({ severity: 'error', message: 'idempotence must be a list of playbooks.', ...find(text, 'idempotence:') });
     if (c.test_hosts !== undefined && typeof c.test_hosts !== 'boolean') out.push({ severity: 'error', message: 'test_hosts must be true or false.', ...find(text, 'test_hosts:') });
     if (c.test_hosts === true && ctx.exists && !ctx.exists(TEST_HOSTS_FILE)) out.push({ severity: 'error', message: `test_hosts is true but ${TEST_HOSTS_FILE} does not exist (run "AWX: Configure Test Hosts").`, ...find(text, 'test_hosts:') });
+    if (c.improve !== undefined && c.improve !== null && c.improve !== false && !['changed', 'all', 'off'].includes(String(c.improve))) out.push({ severity: 'error', message: 'improve must be changed, all or off.', ...find(text, 'improve:') });
+    for (const key of ['improve_block', 'improve_ignore']) {
+      const list = c[key];
+      if (list === undefined || list === null) continue;
+      if (!Array.isArray(list)) out.push({ severity: 'error', message: `${key} must be a list of rules.`, ...find(text, `${key}:`) });
+      else
+        for (const e of list) {
+          const message = ruleProblem(e, key === 'improve_ignore');
+          if (message) out.push({ severity: 'error', message, ...find(text, String(e), text.indexOf(`${key}:`)) });
+        }
+    }
     if (Array.isArray(c.idempotence) && c.idempotence.length && c.test_hosts !== true)
       out.push({ severity: 'warning', message: `The idempotence check runs ${c.idempotence.join(', ')} twice against the inventory: it changes those hosts.`, ...find(text, 'idempotence:') });
     return out;

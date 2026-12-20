@@ -92,6 +92,50 @@ export interface ProjectView {
   rev?: string;
   files(): Promise<string[]>; // project-relative, posix
   read(rel: string): Promise<string | undefined>;
+  /** Read many files at once; much faster than read() for a commit. */
+  readAll?(rels: string[]): Promise<Map<string, string>>;
+}
+
+export async function readFiles(view: ProjectView, rels: string[]): Promise<Map<string, string>> {
+  if (view.readAll) return view.readAll(rels);
+  const out = new Map<string, string>();
+  for (const f of rels) {
+    const text = await view.read(f);
+    if (text !== undefined) out.set(f, text);
+  }
+  return out;
+}
+
+/** Contents of "<rev>:<path>" objects through one `git cat-file --batch`. */
+function catFiles(root: string, specs: string[]): Promise<(string | undefined)[]> {
+  return new Promise((resolve, reject) => {
+    const p = spawn('git', ['cat-file', '--batch'], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const chunks: Buffer[] = [];
+    p.stdout.on('data', (d: Buffer) => chunks.push(d));
+    p.on('error', reject);
+    p.stdin.on('error', () => undefined); // reported by close
+    p.on('close', code => {
+      if (code !== 0) return reject(new Error(`git cat-file failed (exit ${code})`));
+      const all = Buffer.concat(chunks);
+      const out: (string | undefined)[] = [];
+      let at = 0;
+      for (let i = 0; i < specs.length; i++) {
+        const eol = all.indexOf(10, at);
+        if (eol < 0) return reject(new Error('unexpected output from git cat-file'));
+        const m = all.toString('utf8', at, eol).match(/^[0-9a-f]{40,64} (\w+) (\d+)$/);
+        at = eol + 1;
+        if (!m) {
+          out.push(undefined); // "... missing"
+          continue;
+        }
+        const size = Number(m[2]);
+        out.push(m[1] === 'blob' ? all.toString('utf8', at, at + size) : undefined);
+        at += size + 1;
+      }
+      resolve(out);
+    });
+    p.stdin.end(specs.map(s => s + '\n').join(''));
+  });
 }
 
 export function workspaceView(root: string): ProjectView {
@@ -151,6 +195,11 @@ export async function gitView(root: string, source: 'tracked' | 'head', rev = 'H
         return undefined;
       }
     },
+    readAll: async rels => {
+      const names = rels.filter(f => !f.includes('\n'));
+      const texts = await catFiles(root, names.map(f => `${resolved}:${prefix}${f}`));
+      return new Map(names.flatMap((f, i) => (texts[i] === undefined ? [] : [[f, texts[i]!] as [string, string]])));
+    },
   };
 }
 
@@ -184,6 +233,13 @@ export async function snapshotProject(root: string, source: ProjectSource, workD
 
 // ---------------- running a job ----------------
 
+export interface TaskOutcome {
+  file: string; // project-relative
+  line: number; // 1-based, as Ansible reports it
+  name: string;
+  ran: boolean;
+}
+
 export interface RunnerResult {
   status: JobStatus;
   rc: number;
@@ -191,11 +247,13 @@ export interface RunnerResult {
   artifacts: Record<string, unknown>;
   /** Tasks that reported "changed", per host (for idempotence reports). */
   changedTasks: { host: string; task: string }[];
+  /** Tasks by where they are in the project, and whether any host really ran them. */
+  tasks: TaskOutcome[];
   transcript: string;
 }
 
 /** Read ansible-runner artifacts (status, stats, changed tasks) after a run. */
-export function readRunnerResults(outputDir: string): { runnerStatus: string; stats?: Record<string, unknown>; changedTasks: { host: string; task: string }[] } {
+export function readRunnerResults(outputDir: string): { runnerStatus: string; stats?: Record<string, unknown>; changedTasks: { host: string; task: string }[]; tasks: TaskOutcome[] } {
   const runnerDir = path.join(outputDir, 'job');
   let runnerStatus = '';
   try {
@@ -205,6 +263,7 @@ export function readRunnerResults(outputDir: string): { runnerStatus: string; st
   }
   let stats: Record<string, unknown> | undefined;
   const changedTasks: { host: string; task: string }[] = [];
+  const tasks = new Map<string, TaskOutcome>();
   try {
     const evDir = path.join(runnerDir, 'job_events');
     const files = fs.readdirSync(evDir).filter(f => f.endsWith('.json'));
@@ -212,6 +271,12 @@ export function readRunnerResults(outputDir: string): { runnerStatus: string; st
     for (const f of files) {
       const ev = JSON.parse(fs.readFileSync(path.join(evDir, f), 'utf8'));
       if (ev.event === 'playbook_on_stats') stats = ev.event_data;
+      const at = /^runner_on_(ok|failed|skipped)$/.test(ev.event) && String(ev.event_data?.task_path ?? '').match(/^\/runner\/project\/(.+):(\d+)$/);
+      if (at) {
+        const t = tasks.get(at[0]) ?? { file: at[1], line: Number(at[2]), name: String(ev.event_data.task ?? ''), ran: false };
+        t.ran ||= ev.event !== 'runner_on_skipped';
+        tasks.set(at[0], t);
+      }
       if ((ev.event === 'runner_on_ok' || ev.event === 'runner_item_on_ok') && ev.event_data?.res?.changed) {
         const entry = { host: String(ev.event_data.host), task: String(ev.event_data.task ?? ev.event_data.task_action ?? '?') };
         if (!changedTasks.some(c => c.host === entry.host && c.task === entry.task)) changedTasks.push(entry);
@@ -220,7 +285,7 @@ export function readRunnerResults(outputDir: string): { runnerStatus: string; st
   } catch {
     /* no events */
   }
-  return { runnerStatus, stats, changedTasks };
+  return { runnerStatus, stats, changedTasks, tasks: [...tasks.values()] };
 }
 
 export interface RunJobOptions {
@@ -327,7 +392,7 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
   }
   if (rc !== 0 && deep.length && /Input\/output error/.test(transcript))
     write(`\nWindows folders more than 16 levels deep can't be read from a container. Move the project to a shorter path. Too deep: ${deep[0]}\n`);
-  const { runnerStatus, stats, changedTasks } = readRunnerResults(outputDir);
+  const { runnerStatus, stats, changedTasks, tasks } = readRunnerResults(outputDir);
   let status: JobStatus;
   if (o.isCanceled?.() || runnerStatus === 'canceled') status = 'canceled';
   else if (runnerStatus === 'successful' && rc === 0) status = 'successful';
@@ -339,6 +404,7 @@ export async function runJob(o: RunJobOptions): Promise<RunnerResult> {
     hosts: summarizeStats(stats),
     artifacts: ((stats?.artifact_data as Record<string, unknown>) ?? {}) as Record<string, unknown>,
     changedTasks,
+    tasks,
     transcript,
   };
 }

@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": ".", "outDir": "out-test", "types": ["node"] },
-  "include": ["test", "src/inventoryModel.ts", "src/credentialTypes.ts", "src/jobBuilder.ts", "src/lint.ts", "src/jobTypes.ts", "src/survey.ts", "src/configCheck.ts", "src/core.ts", "src/preflight.ts", "src/model.ts", "src/templates.ts", "src/hostEnv.ts", "src/hook.ts", "src/vsix.ts", "src/testHosts.ts", "src/devContainerConfig.ts"]
+  "include": ["test", "src/inventoryModel.ts", "src/credentialTypes.ts", "src/jobBuilder.ts", "src/lint.ts", "src/jobTypes.ts", "src/survey.ts", "src/configCheck.ts", "src/core.ts", "src/preflight.ts", "src/model.ts", "src/templates.ts", "src/hostEnv.ts", "src/hook.ts", "src/vsix.ts", "src/testHosts.ts", "src/advice.ts", "src/secrets.ts", "src/devContainerConfig.ts"]
 }

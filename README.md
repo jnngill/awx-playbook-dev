@@ -195,10 +195,43 @@ The goal: a playbook that passes here runs the first time in AWX / AAP.
 4. **Syntax check in the EE**: after the project update (requirements), `ansible-playbook --syntax-check` for every playbook inside the execution environment, so missing roles, collections, modules and files are caught. `ansible-lint` runs too if the EE has it.
 5. **Idempotence** for the playbooks listed under `idempotence:`. Each runs twice with the job template's credentials, inventory and survey defaults, and the second run must change nothing. **These runs change the hosts in the inventory**, unless `test_hosts: true` runs them on [throwaway test hosts](#throwaway-test-hosts).
 6. **Playbooks run**: lists every playbook as run, syntax only, failed or excluded.
+7. **Secrets in files** and **Improve before pushing**: see below.
 
 The result is **READY TO PUSH** only if every playbook really ran. If nothing failed but some playbooks were only syntax-checked, or a run was skipped (missing credentials, no matching host), it is **CHECKS PASSED, NOT FULLY TESTED**. That doesn't block a push unless `strict: true`.
 
 Results go to a terminal and the Problems panel (`awx-preflight`, `ansible-lint`); the status bar shows **Ready to push** / **Not fully tested** / **Not ready to push**. **AWX: Run Playbook and Verify Idempotence** does the two-run check for one playbook (editor "…" menu).
+
+### Improve before pushing
+After the checks, the preflight and the pre-push hook list what works but could be better, most important first:
+
+| Level | Rule | What it finds |
+|---|---|---|
+| high | `AWX101` | passwords, tokens and private keys in files (**blocks the push**) |
+| high | `AWX102` | tasks that can print a secret and have no `no_log: true` |
+| high | `AWX105` | `ignore_errors: true` |
+| high | `AWX106` | downloads without a checksum, certificate or signature checks turned off |
+| medium | `AWX103` | `command`, `shell`, `raw` and `script` without `changed_when`, `creates` or `removes` |
+| medium | `AWX104` | `state: latest`, and git checkouts of whatever is newest |
+| medium | `AWX107` | collections and roles without a version |
+| medium | `AWX108` | an execution environment tagged `latest`, or none named |
+| medium | `AWX110` | variables that nothing in the project sets |
+| medium | `AWX112` | tasks that were skipped in every idempotence run |
+| low | `AWX109` | survey answers no playbook uses |
+| low | `AWX113` | roles nothing uses |
+| low | `AWX114` | plays and tasks without a name |
+| low | `AWX004`, `AWX008` | short module names, files that are lost when the job ends |
+
+Suggestions cover the files in the commits you are about to push; if everything is pushed already, the whole project. They never block the push unless you say so in `.awxdev/preflight.yml`:
+
+```yaml
+improve: changed          # changed | all | off
+improve_block: [AWX101]   # add rules to enforce them, e.g. AWX102; [] blocks nothing
+improve_ignore: [AWX114, "AWX101:tests/"]   # leave out a rule, everywhere or under a path
+```
+
+`# awx-ignore: AWX103` at the end of a line silences one finding. The rules that look at a single playbook also show in the editor, with quick fixes for `no_log` and `changed_when` (turn off with `awxDev.lint.improvements`).
+
+**Secrets** are looked for in every commit that isn't on the remote yet, not only in the last one: a password that a later commit removed is still sent by the push. Only the project folder is searched, the value is never printed, and it recognises common token formats and settings named like a password, so it can't find everything. If a secret was already pushed, changing it is the only real fix.
 
 ### Pre-push hook and command line
 **AWX: Install Git Pre-push Hook** makes `git push` run the preflight on the commits being pushed and block the push when it fails (`git push --no-verify` skips it once; `AWXDEV_SKIP_PREFLIGHT=1` too). The hook needs `node` on PATH and uses the same container engine.
@@ -209,7 +242,7 @@ The same checks run anywhere, for example in CI:
 node .git/hooks/awxdev-preflight.js --project . --source head
 ```
 
-Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>` (for everything, whatever the job templates say), `--default-image <EE>` (for templates that name none), `--engine podman|docker`, `--no-idempotence`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip. With `test_hosts: true`, machine credentials need no secrets at all.
+Options: `--source head|tracked|workspace`, `--rev <commit>`, `--image <EE>` (for everything, whatever the job templates say), `--default-image <EE>` (for templates that name none), `--engine podman|docker`, `--no-idempotence`, `--improve changed|all|off`, `--strict` (warnings fail too, including playbooks that were not run), `--json`. Exit code 0 = no check failed (with `--strict` also: every playbook ran), 1 = not ready. Outside VS Code, credentials can't read VS Code's secret storage: machine credentials with `ssh_key_file` work, others make the idempotence check skip. With `test_hosts: true`, machine credentials need no secrets at all.
 
 ## Working in a dev container
 

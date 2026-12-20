@@ -26,7 +26,7 @@ test('coverage: an unrun playbook warns, names itself, and never reads as ready'
   assert.deepEqual(c.details, ['site.yml: run', 'alma.yml: syntax only, not run (why)', 'demo.yml: excluded in preflight.yml']);
   assert.equal(coverageCheck(coverage, [], true).status, 'fail');
   assert.equal(coverageCheck(coverage.slice(0, 1), [], true).status, 'pass');
-  const report: PreflightReport = { ok: true, complete: false, coverage, source: 'head', playbooks: ['site.yml', 'alma.yml'], checks: [c], diagnostics: [] };
+  const report: PreflightReport = { ok: true, complete: false, coverage, source: 'head', playbooks: ['site.yml', 'alma.yml'], checks: [c], diagnostics: [], suggestions: [], otherSuggestions: 0 };
   assert.match(reportSummary(report), /^CHECKS PASSED, NOT FULLY TESTED \(1 of 2 playbooks run\)/);
   assert.match(reportSummary({ ...report, complete: true }), /^READY TO PUSH/);
   assert.match(reportSummary({ ...report, ok: false }), /^NOT READY/);

@@ -2,7 +2,7 @@
   "name": "awx-playbook-dev",
   "displayName": "AWX / AAP Playbook Developer",
   "description": "Develop Ansible playbooks targeted at AWX and Ansible Automation Platform 2.7+: simple inventory, credentials and notifiers, and test runs inside a real execution environment container using ansible-runner, the same way the controller runs jobs.",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "publisher": "local-dev",
   "license": "MIT",
   "engines": {
@@ -720,6 +720,11 @@
           "default": true,
           "description": "Show AWX / AAP compatibility problems in playbooks."
         },
+        "awxDev.lint.improvements": {
+          "type": "boolean",
+          "default": true,
+          "description": "Suggest improvements in playbooks: secrets that can show up in the output, commands that always report \"changed\", ignored errors, missing names."
+        },
         "awxDev.lint.requireFqcn": {
           "type": "boolean",
           "default": true,
@@ -773,7 +778,7 @@
   "scripts": {
     "compile": "tsc -p . --noEmit && node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js out-test/test/testHosts.test.js",
+    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js out-test/test/testHosts.test.js out-test/test/advice.test.js",
     "pretest": "tsc -p tsconfig.test.json",
     "package": "npm run compile && vsce package --no-dependencies"
   },

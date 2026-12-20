@@ -46,6 +46,12 @@ export const BUILTIN_MODULES = new Set([
 
 const IGNORE_RE = /#\s*awx-ignore(?::\s*([A-Z0-9_,\s]+))?\s*$/;
 
+/** Is this finding silenced with "# awx-ignore" or "# awx-ignore: CODE" at the end of its line? */
+export function ignoredOnLine(line: string, code: string): boolean {
+  const m = line.match(IGNORE_RE);
+  return !!m && (!m[1] || m[1].split(/[\s,]+/).includes(code));
+}
+
 export interface LintOptions {
   requireFqcn: boolean;
   /** Collections in the EE image ("ns.name"); undefined when not known yet. */
@@ -77,7 +83,7 @@ const WRITES_LOCAL = new Set(['copy', 'template', 'lineinfile', 'blockinfile', '
 const SRC_MODULES = new Set(['copy', 'template', 'unarchive', 'script', 'include_vars', 'assemble', 'patch', 'authorized_key']);
 const SECRET_VARS = /^(ansible_(ssh_)?pass(word)?|ansible_become_pass(word)?|ansible_sudo_pass|ansible_ssh_private_key_file)$/;
 
-function shortName(mod: string) {
+export function shortName(mod: string) {
   const parts = mod.split('.');
   return parts.length >= 3 ? parts.slice(2).join('.') : mod;
 }
@@ -293,13 +299,10 @@ export function lintText(text: string, opts: LintOptions, kind: 'auto' | 'playbo
 }
 
 /** Drop findings silenced with "# awx-ignore[: CODE, ...]" and add the ignore / fix-all actions. */
-function finishFindings(findings: Finding[], text: string): Finding[] {
+export function finishFindings(findings: Finding[], text: string): Finding[] {
   const lines = text.split('\n').map(l => l.replace(/\r$/, ''));
   const kept = findings.filter(f => {
-    const m = (lines[f.line] ?? '').match(IGNORE_RE);
-    if (!m) return true;
-    if (!m[1]) return false;
-    return !m[1].split(/[\s,]+/).includes(f.code);
+    return !ignoredOnLine(lines[f.line] ?? '', f.code);
   });
   const fqcn = kept.filter(f => f.code === 'AWX004' && f.fixes?.length);
   for (const f of kept) {

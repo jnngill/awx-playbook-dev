@@ -1,7 +1,7 @@
 // awxdev-preflight: "ready to push" checks from a terminal, CI, or the git pre-push hook.
 //   node awxdev-preflight.js [--project DIR] [--source head|tracked|workspace] [--rev REV]
 //                            [--image IMAGE] [--default-image IMAGE] [--engine podman|docker]
-//                            [--no-idempotence] [--strict] [--json] [--hook]
+//                            [--no-idempotence] [--improve changed|all|off] [--strict] [--json] [--hook]
 // Exit code 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = usage / setup error.
 import * as fs from 'fs';
 import * as os from 'os';
@@ -39,7 +39,7 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<number> {
   if (flag('help') || flag('h')) {
-    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--default-image IMAGE] [--engine podman|docker] [--no-idempotence] [--strict] [--json] [--hook]\nExit 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
+    console.log('awxdev-preflight [--project DIR] [--source head|tracked|workspace] [--rev REV] [--image IMAGE] [--default-image IMAGE] [--engine podman|docker] [--no-idempotence] [--improve changed|all|off] [--strict] [--json] [--hook]\nExit 0 = no check failed (with --strict also: every playbook ran), 1 = not ready, 2 = setup error. AWXDEV_SKIP_PREFLIGHT=1 skips.');
     return 0;
   }
   if (process.env.AWXDEV_SKIP_PREFLIGHT === '1') {
@@ -66,6 +66,14 @@ async function main(): Promise<number> {
   }
   if (arg('source')) config.source = arg('source') as ProjectSource;
   if (flag('no-idempotence')) config.idempotence = [];
+  const improve = arg('improve');
+  if (improve !== undefined) {
+    if (!['changed', 'all', 'off'].includes(improve)) {
+      console.error('--improve must be changed, all or off');
+      return 2;
+    }
+    config.improve = improve as typeof config.improve;
+  }
   if (flag('strict')) config.strict = true;
 
   // Job templates name their own EE; --image overrides them all, --default-image is for those that name none.
@@ -75,8 +83,10 @@ async function main(): Promise<number> {
 
   // In the pre-push hook git passes "<local ref> <local sha> <remote ref> <remote sha>" lines: check each pushed commit.
   let revs: (string | undefined)[] = [arg('rev')];
+  const remoteShas = new Map<string, string>();
   if (flag('hook')) {
     const lines = (await readStdin()).split('\n').map(l => l.trim().split(/\s+/)).filter(p => p.length >= 4);
+    for (const p of lines) if (!remoteShas.has(p[1])) remoteShas.set(p[1], p[3]);
     const shas = [...new Set(lines.map(p => p[1]).filter(s => !/^0+$/.test(s)))];
     if (lines.length && !shas.length) return 0; // only branch deletions
     if (shas.length) revs = shas;
@@ -107,6 +117,8 @@ async function main(): Promise<number> {
         workDir: path.join(base, 'work'),
         container: { pull: 'missing', selinuxRelabel: process.env.AWXDEV_SELINUX === '1', extraArgs: (process.env.AWXDEV_CONTAINER_ARGS ?? '').split(' ').filter(Boolean) },
         rev,
+        remote: arg('remote') || undefined,
+        remoteSha: rev && remoteShas.get(rev),
         hostKeyChecking: false,
         userName: os.userInfo().username,
         getSecrets: async () => undefined,
@@ -119,6 +131,7 @@ async function main(): Promise<number> {
     log(`\n\x1b[1m${!report.ok ? '\x1b[31m' : report.complete ? '\x1b[32m' : '\x1b[33m'}${reportSummary(report)}\x1b[0m\n`);
   }
   if (json) console.log(JSON.stringify(reports.length === 1 ? reports[0] : reports, null, 2));
+  if (allOk && flag('hook') && reports.some(r => r.suggestions.length)) log('\nThe suggestions do not block the push.\n');
   if (!allOk && flag('hook')) log('\nPush blocked by the AWX preflight. Fix the problems above, or push anyway with: git push --no-verify\n');
   return allOk ? 0 : 1;
 }

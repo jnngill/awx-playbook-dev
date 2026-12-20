@@ -131,3 +131,9 @@ export function surveyDefaults(spec: SurveySpec): { vars: Record<string, unknown
   }
   return { vars, missing };
 }
+
+/** Variables of the password questions in a survey file, however incomplete the file is. */
+export function secretQuestions(data: unknown): string[] {
+  const spec = (data as SurveySpec | undefined)?.spec;
+  return Array.isArray(spec) ? spec.filter(q => q?.type === 'password' && q.variable).map(q => String(q.variable)) : [];
+}

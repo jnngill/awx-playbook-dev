@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import YAML from 'yaml';
 import { ContainerOptions, BuildInput } from './jobBuilder';
-import { ProjectSource, ProjectView, RunnerResult, gitInfo, gitView, runJob, snapshotProject, totalChanged, workspaceView } from './core';
+import { ProjectSource, ProjectView, RunnerResult, TaskOutcome, gitInfo, gitView, readFiles, repoPrefix, runJob, snapshotProject, totalChanged, workspaceView } from './core';
 import { isPlaybookText, lintText } from './lint';
 import { keyHome } from './hostEnv';
 import { checkConfig, configKind } from './configCheck';
@@ -13,6 +13,8 @@ import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolv
 import { AWXDEV_DIR } from './model';
 import { DEFAULT_INVENTORY_FILE, DEFAULT_SURVEY_FILE, TEMPLATES_DIR, SURVEYS_DIR, TemplateFile, loadTemplates, resolveRun, templatesFor } from './templates';
 import { SurveySpec, surveyDefaults, validateSpec } from './survey';
+import { AdviceProject, RULES, SECRET_RULE, Suggestion, adviseProject, formatSuggestions, isIgnored, ruleProblem, sortSuggestions } from './advice';
+import { PushRange, SecretHit, isTextFile, scanPush, scanSecrets } from './secrets';
 import { TEST_HOSTS_FILE, TestHostSession, startTestHosts, testHostPlan, useTestHosts, usersFor, withoutSecrets, namesOf } from './testHosts';
 
 export interface PreflightConfig {
@@ -26,9 +28,15 @@ export interface PreflightConfig {
   strict: boolean;
   /** Do those runs on the throwaway hosts of .awxdev/test_hosts.yml, whatever the job templates say. */
   test_hosts: boolean;
+  /** Suggestions for the files being pushed, for every file, or none. */
+  improve: 'changed' | 'all' | 'off';
+  /** Rules that block the push instead of only being suggested. */
+  improve_block: string[];
+  /** Rules to leave out, everywhere ("AWX114") or in some files ("AWX101:tests/"). */
+  improve_ignore: string[];
 }
 
-export const DEFAULT_PREFLIGHT: PreflightConfig = { source: 'head', syntax_check: true, ansible_lint: 'auto', idempotence: [], exclude: [], strict: false, test_hosts: false };
+export const DEFAULT_PREFLIGHT: PreflightConfig = { source: 'head', syntax_check: true, ansible_lint: 'auto', idempotence: [], exclude: [], strict: false, test_hosts: false, improve: 'changed', improve_block: [SECRET_RULE], improve_ignore: [] };
 
 export const PREFLIGHT_TEMPLATE = `# "Ready to push" checks (AWX: Preflight, the pre-push hook and the awxdev-preflight command).
 # source: head      -> check the last commit, i.e. exactly what AWX will sync after the push (default)
@@ -47,6 +55,10 @@ idempotence: []
 test_hosts: false         # true: run them on new containers instead of the real hosts (.awxdev/test_hosts.yml)
 exclude: []               # playbooks (project-relative paths) to skip
 strict: false             # true: warnings (uncommitted changes, playbooks that were not run) also block the push
+# Suggestions for playbooks that work but could be better ("Improve before pushing").
+improve: changed          # changed: files in the commits being pushed | all: every file | off
+improve_block: [AWX101]   # rules that block the push; AWX101 = passwords, tokens and private keys in files
+improve_ignore: []        # rules to leave out: AWX114, or "AWX101:tests/" for some files only
 `;
 
 export function parsePreflightConfig(text: string | undefined): { config: PreflightConfig; error?: string } {
@@ -59,6 +71,15 @@ export function parsePreflightConfig(text: string | undefined): { config: Prefli
     c.idempotence = Array.isArray(c.idempotence) ? c.idempotence.map(String) : [];
     if (typeof c.test_hosts !== 'boolean') throw new Error('test_hosts must be true or false');
     c.exclude = Array.isArray(c.exclude) ? c.exclude.map(String) : [];
+    if ((c.improve as unknown) === false || c.improve === null) c.improve = 'off';
+    if (!['changed', 'all', 'off'].includes(c.improve)) throw new Error('improve must be changed, all or off');
+    // A typo here must not silently stop a rule from blocking.
+    for (const key of ['improve_block', 'improve_ignore'] as const) {
+      if (c[key] !== null && !Array.isArray(c[key])) throw new Error(`${key} must be a list of rules`);
+      c[key] = (c[key] ?? []).map(String);
+      const problem = c[key].map(e => ruleProblem(e, key === 'improve_ignore')).find(x => x);
+      if (problem) throw new Error(`${key}: ${problem}`);
+    }
     return { config: c };
   } catch (e) {
     return { config: { ...DEFAULT_PREFLIGHT }, error: `preflight.yml: ${(e as Error).message.split('\n')[0]}` };
@@ -103,6 +124,10 @@ export interface PreflightReport {
   playbooks: string[];
   checks: CheckResult[];
   diagnostics: PreflightDiagnostic[];
+  /** What could be better; only the rules in improve_block affect ok. */
+  suggestions: Suggestion[];
+  /** Suggestions in files that are not part of the push. */
+  otherSuggestions: number;
 }
 
 export interface PreflightEnv {
@@ -116,6 +141,9 @@ export interface PreflightEnv {
   workDir: string;
   container: Omit<ContainerOptions, 'engine'>;
   rev?: string; // commit to check when source is head (pre-push hook passes the pushed commit)
+  /** The remote being pushed to and what it has now (pre-push hook); otherwise any remote counts. */
+  remote?: string;
+  remoteSha?: string;
   eeCollections?: (image: string) => Set<string> | undefined;
   hostKeyChecking: boolean;
   userName: string;
@@ -344,6 +372,8 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   const syntax = new Map<string, boolean>(); // playbook -> syntax check passed
   const runs = new Map<string, { ok: boolean; names?: string[]; note?: string; testHosts?: string[] }>(); // playbooks that were really run
   const notRun = new Map<string, string>(); // asked for in idempotence:, but could not run
+  const tasks: TaskOutcome[] = []; // of the runs, to find tasks that never ran
+  const infos: Suggestion[] = [];
   const warnOrFail = (warn: boolean): CheckStatus => (warn ? (cfg.strict ? 'fail' : 'warn') : 'pass');
 
   // 1. git: what will actually be pushed
@@ -354,14 +384,14 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   if (!git.isRepo) {
     if (source !== 'workspace') {
       add({ name: 'Git', status: 'fail', summary: 'not a git repository. AWX syncs projects from git; run "git init" and commit, or set source: workspace.', details: [] });
-      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics };
+      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics, suggestions: [], otherSuggestions: 0 };
     }
     add({ name: 'Git', status: warnOrFail(true), summary: 'not a git repository; AWX syncs projects from git', details: [] });
     view = workspaceView(env.root);
   } else {
     if (source === 'head' && !git.head) {
       add({ name: 'Git', status: 'fail', summary: 'no commits yet; commit the project first', details: [] });
-      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics };
+      return { ok: false, complete: false, coverage: [], source, playbooks: [], checks, diagnostics, suggestions: [], otherSuggestions: 0 };
     }
     view = source === 'workspace' ? workspaceView(env.root) : await gitView(env.root, source, env.rev ?? 'HEAD');
     rev = view.rev;
@@ -433,7 +463,11 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       const images = taskFiles.includes(f) ? [...new Set(playbooks.flatMap(imagesFor))] : imagesFor(f);
       const image = images.length === 1 ? images[0] : undefined;
       for (const x of lintText(text, { requireFqcn: true, eeCollections: image ? env.eeCollections?.(image) : undefined, eeImage: image }, taskFiles.includes(f) ? 'tasks' : 'auto')) {
-        if (x.severity === 'info') continue;
+        if (x.severity === 'info') {
+          // Most commands only read something, so AWX008 is too often wrong about them.
+          if (RULES[x.code] && !(x.code === 'AWX008' && /^This (?:command|shell) /.test(x.message))) infos.push({ code: x.code, level: RULES[x.code].level, file: f, line: x.line, col: x.col, message: x.message });
+          continue;
+        }
         if (x.severity === 'error') errors++;
         else warnings++;
         details.push(`${f}:${x.line + 1}: ${x.code} ${x.message}`);
@@ -448,6 +482,58 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
         summary: `${playbooks.length} playbook(s), ${taskFiles.length} role task file(s): ${errors} error(s), ${warnings} warning(s)`,
         details,
       });
+  }
+
+  // Secrets and suggestions look at the files as they will be pushed, and at the commits no remote has yet
+  const wanted = (code: string, file: string) => !isIgnored({ code, file }, cfg.improve_ignore);
+  const blocks = (code: string) => cfg.improve_block.includes(code);
+  const prefix = git.isRepo ? await repoPrefix(env.root) : '';
+  const local = (f: string) => (f.startsWith(prefix) ? f.slice(prefix.length) : f);
+  const edited = source === 'head' ? [] : [...git.changed, ...(source === 'workspace' ? git.untracked : [])].map(local);
+  let names = (await view.files()).filter(isTextFile);
+  if (git.isRepo && source === 'workspace') {
+    const inGit = new Set([...(await (await gitView(env.root, 'tracked')).files()), ...edited]);
+    names = names.filter(f => inGit.has(f)); // ignored files are never pushed
+  }
+  const texts = await readFiles(view, names);
+  let push: PushRange | undefined;
+  let pushError: string | undefined;
+  if (git.head) {
+    try {
+      push = await scanPush(env.root, rev ?? 'HEAD', env.remote, env.remoteSha);
+    } catch (e) {
+      pushError = (e as Error).message.split('\n')[0];
+    }
+  }
+  if (blocks(SECRET_RULE) || cfg.improve !== 'off') {
+    const key = (h: SecretHit) => `${h.file}\n${h.text}`;
+    const found = [...texts].flatMap(([f, t]) => scanSecrets(f, t)).filter(h => wanted(SECRET_RULE, h.file));
+    const silenced = new Set(found.filter(h => h.ignored).map(key));
+    const now = found.filter(h => !h.ignored);
+    const here = new Set(now.map(key));
+    const added = (push?.hits ?? []).filter(h => !h.ignored && !silenced.has(key(h)) && wanted(SECRET_RULE, h.file));
+    const isNew = new Set(added.map(key));
+    // Without git, or when the history could not be read, nothing is known to be on the remote already.
+    const fresh = now.filter(h => !push || isNew.has(key(h)) || edited.includes(h.file));
+    const old = now.filter(h => !fresh.includes(h));
+    const gone = [...new Map(added.filter(h => !here.has(key(h))).map(h => [key(h), h])).values()];
+    const say = (h: SecretHit) => `${h.file}:${h.line + 1}: ${h.what}`;
+    const note = (h: SecretHit, severity: 'error' | 'warning', message: string) => diagnostics.push({ file: h.file, line: h.line, col: 0, severity, message: `${SECRET_RULE} ${message}`, source: 'awx-preflight' });
+    const bad = fresh.length + gone.length;
+    fresh.forEach(h => note(h, blocks(SECRET_RULE) ? 'error' : 'warning', `${h.what}. Keep it in a credential, or encrypt it with ansible-vault.`));
+    old.forEach(h => note(h, 'warning', `${h.what} is already on the remote. Change that secret, then remove it here.`));
+    add({
+      name: 'Secrets in files',
+      status: bad ? (blocks(SECRET_RULE) ? 'fail' : warnOrFail(true)) : warnOrFail(old.length > 0 || !!pushError),
+      summary: bad ? `${bad} would be pushed` : old.length ? `${old.length} already on the remote` : pushError ? 'none in the files, but the commits could not be checked' : `none found in ${texts.size} file(s)${push?.commits.length ? ` and ${push.commits.length} commit(s) to push` : ''}`,
+      details: [
+        ...fresh.map(h => `${say(h)}. Keep it in a credential, or encrypt it with ansible-vault`),
+        ...gone.map(h => `${say(h)} in commit ${h.commit?.slice(0, 8)}. A later commit removed it, but the push still sends that commit: squash or rebase it away`),
+        ...old.map(h => `${say(h)}, already pushed: change that secret, then remove it here`),
+        ...(fresh.length ? [`Not a secret? End the line with "# awx-ignore: ${SECRET_RULE}", or add "${SECRET_RULE}:path/" to improve_ignore in preflight.yml`] : []),
+        ...(pushError ? [`git: ${pushError}`] : []),
+      ],
+    });
   }
 
   // 4. inside the execution environment: project update + syntax-check (+ ansible-lint)
@@ -578,6 +664,11 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
       fs.rmSync(jobDir, { recursive: true, force: true });
       const r = await runJob({ engine: env.engine, input: onTest?.input ?? prep.input, project, jobDir, cacheDir: env.cacheDir, container: onTest ? { ...env.container, extraArgs: onTest.extraArgs } : env.container, extraFiles: onTest?.extraFiles, secretValues: prep.secretValues, onOutput: () => undefined });
       results.push(r);
+      for (const t of r.tasks) {
+        const seen = tasks.find(x => x.file === t.file && x.line === t.line);
+        if (seen) seen.ran ||= t.ran;
+        else tasks.push({ ...t });
+      }
       if (r.status !== 'successful') break;
     }
     } finally {
@@ -637,13 +728,63 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
     add(coverageCheck(coverage, cfg.exclude.filter(f => files.includes(f)), cfg.strict));
   }
 
+  // 7. what works but could be better
+  let suggestions: Suggestion[] = [];
+  let otherSuggestions = 0;
+  const blocking = cfg.improve_block.filter(c => c !== SECRET_RULE); // secrets have their own check
+  if (cfg.improve !== 'off' || blocking.length) {
+    const all = adviseProject(adviceProject(env, texts, playbooks, templates, tasks), infos).filter(s => wanted(s.code, s.file));
+    // With nothing left to push there are no changed files, so look at everything.
+    const changed = cfg.improve !== 'all' && push?.commits.length ? new Set([...push.files, ...edited]) : cfg.improve !== 'all' && edited.length ? new Set(edited) : undefined;
+    const scope = changed ? `the ${changed.size} changed file(s)` : 'the project';
+    const inScope = all.filter(s => !changed || changed.has(s.file));
+    otherSuggestions = all.length - inScope.length;
+    const must = inScope.filter(s => blocking.includes(s.code));
+    if (must.length) add({ name: 'Required improvements', status: 'fail', summary: `${must.length} (improve_block in preflight.yml)`, details: must.map(s => `${s.file}:${s.line + 1}: ${s.code} ${s.message}`) });
+    suggestions = sortSuggestions(cfg.improve === 'off' ? [] : inScope.filter(s => !must.includes(s)));
+    for (const s of [...must, ...suggestions])
+      diagnostics.push({ file: s.file, line: s.line, col: s.col, severity: must.includes(s) ? 'error' : s.level === 'high' ? 'warning' : 'info', message: `${s.code} ${s.message}`, source: 'awx-improve' });
+    if (cfg.improve !== 'off') env.log(`\n${formatSuggestions(suggestions, scope, otherSuggestions)}`);
+    else otherSuggestions = 0;
+  }
+
   const ok = !checks.some(c => c.status === 'fail');
-  return { ok, complete: coverage.length > 0 && coverage.every(c => c.level === 'run'), coverage, source: view.source, rev, playbooks, checks, diagnostics };
+  return { suggestions, otherSuggestions, ok, complete: coverage.length > 0 && coverage.every(c => c.level === 'run'), coverage, source: view.source, rev, playbooks, checks, diagnostics };
+}
+
+function adviceProject(env: PreflightEnv, files: Map<string, string>, playbooks: string[], templates: TemplateFile[], tasks: TaskOutcome[]): AdviceProject {
+  const rel = (f: string) => path.relative(env.root, path.resolve(env.root, f)).split(path.sep).join('/');
+  const all = new Map(files);
+  const surveys = new Map<string, AdviceProject['surveys'][number]>();
+  for (const t of templates) {
+    // The inventory may not be in git, but its variables do exist in the test runs.
+    const inventory = inventoryPath(env.root, t);
+    const text = readIf(inventory);
+    if (text !== undefined) all.set(rel(inventory), text);
+    if (!t.data.survey_enabled) continue;
+    const file = rel(t.data.survey || DEFAULT_SURVEY_FILE);
+    const raw = readIf(path.join(env.root, file));
+    if (!raw || surveys.has(file)) continue;
+    try {
+      const { spec } = validateSpec(JSON.parse(raw));
+      if (spec) surveys.set(file, { file, text: raw, spec });
+    } catch {
+      /* reported with the local settings */
+    }
+  }
+  return {
+    files: all,
+    playbooks,
+    taskFiles: [...files.keys()].filter(f => /(^|\/)(?:tasks|handlers)\/.+\.ya?ml$/.test(f) && !/^(?:\.awxdev|collections|\.github)\/|(^|\/)(?:molecule|tests?)\//.test(f)),
+    templates: templates.filter(t => !t.error).map(t => ({ file: t.file, text: readIf(path.join(env.root, t.file)) ?? '', name: t.data.name, image: imageOf(env, t), ownImage: !!(env.forceImage || t.data.execution_environment), extraVars: Object.keys(t.data.extra_vars ?? {}) })),
+    surveys: [...surveys.values()],
+    tasks,
+  };
 }
 
 export function reportSummary(r: PreflightReport): string {
   const count = (s: CheckStatus) => r.checks.filter(c => c.status === s).length;
   const ran = r.coverage.filter(c => c.level === 'run').length;
   const verdict = !r.ok ? 'NOT READY' : r.complete ? 'READY TO PUSH' : `CHECKS PASSED, NOT FULLY TESTED (${ran} of ${r.playbooks.length} playbooks run)`;
-  return `${verdict}: ${count('pass')} passed, ${count('warn')} warning(s), ${count('fail')} failed, ${count('skip')} skipped`;
+  return `${verdict}: ${count('pass')} passed, ${count('warn')} warning(s), ${count('fail')} failed, ${count('skip')} skipped${r.suggestions.length ? `, ${r.suggestions.length} suggestion(s)` : ''}`;
 }

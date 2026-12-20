@@ -41,6 +41,45 @@
     "test_hosts": {
       "type": "boolean",
       "description": "Do the idempotence runs on throwaway containers (.awxdev/test_hosts.yml) instead of the real hosts"
+    },
+    "improve": {
+      "enum": [
+        "changed",
+        "all",
+        "off",
+        false
+      ],
+      "description": "Suggestions for the files being pushed, for every file, or none"
+    },
+    "improve_block": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "AWX004",
+          "AWX008",
+          "AWX101",
+          "AWX102",
+          "AWX103",
+          "AWX104",
+          "AWX105",
+          "AWX106",
+          "AWX107",
+          "AWX108",
+          "AWX109",
+          "AWX110",
+          "AWX112",
+          "AWX113",
+          "AWX114"
+        ]
+      },
+      "description": "Rules that block the push. Default: AWX101 (passwords, tokens and private keys in files)"
+    },
+    "improve_ignore": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Rules to leave out: \"AWX114\", or \"AWX101:tests/\" for some files only"
     }
   }
 }

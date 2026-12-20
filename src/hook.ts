@@ -11,7 +11,7 @@ export function hookBody(prefix: string, image: string): string {
     '  echo "Push from a terminal outside the dev container, or skip the checks with: git push --no-verify"',
     '  exit 1',
     'elif command -v node >/dev/null 2>&1; then',
-    `  node "$(git rev-parse --git-path hooks)/awxdev-preflight.js" --hook --project ${project} --default-image "${image}" || exit 1`,
+    `  node "$(git rev-parse --git-path hooks)/awxdev-preflight.js" --hook --project ${project} --default-image "${image}" --remote "$1" || exit 1`,
     'else',
     '  echo "awxdev preflight: node is not on PATH, skipping"',
     'fi',

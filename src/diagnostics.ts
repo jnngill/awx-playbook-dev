@@ -3,10 +3,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Finding, Fix, lintText, parseGalaxyList, parseRequirementCollections, Severity } from './lint';
 import * as os from 'os';
+import { adviseText } from './advice';
+import { secretQuestions } from './survey';
 import { awxdevPath, getProjectRoot, currentTemplate, jobTemplates, pickTemplate, readJson, readText, updateJobTemplate } from './project';
 import { checkConfig, configKind, ConfigKind } from './configCheck';
 import { expandKeyPath } from './credentialTypes';
-import { templatesFor } from './templates';
+import { DEFAULT_SURVEY_FILE, templatesFor } from './templates';
 import { effectiveImage, requireEngine } from './runner';
 import { inDevContainer, keyHome, localJobEnv } from './hostEnv';
 import { inventoryNames } from './testHostsUi';
@@ -109,6 +111,7 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
     }
     const kind = /[\\/](tasks|handlers)[\\/]/.test(doc.fileName) ? 'tasks' : 'auto';
     const findings = this.lint(doc, cfg, ee, reqs, image, kind);
+    if (cfg.get<boolean>('lint.improvements', true)) findings.push(...adviseText(doc.getText(), kind, { secretVars: root && this.surveySecrets(root), handlers: /[\\/]handlers[\\/]/.test(doc.fileName) }));
     this.findings.set(doc.uri.toString(), findings);
     this.collection.set(
       doc.uri,
@@ -119,6 +122,12 @@ export class AwxDiagnostics implements vscode.CodeActionProvider {
         return d;
       })
     );
+  }
+
+  /** Variables of the password questions in the project's surveys. */
+  private surveySecrets(root: vscode.WorkspaceFolder): Set<string> {
+    const files = new Set(jobTemplates(root).filter(t => t.data.survey_enabled).map(t => t.data.survey || DEFAULT_SURVEY_FILE));
+    return new Set([...files].flatMap(f => secretQuestions(readJson<unknown>(path.resolve(root.uri.fsPath, f), undefined))));
   }
 
   private lint(doc: vscode.TextDocument, cfg: vscode.WorkspaceConfiguration, ee: Set<string> | undefined, reqs: Set<string>, image: string | undefined, kind: 'tasks' | 'auto') {
