@@ -7,6 +7,7 @@ import YAML from 'yaml';
 import { ContainerOptions, BuildInput } from './jobBuilder';
 import { ProjectSource, ProjectView, RunnerResult, TaskOutcome, gitInfo, gitView, readFiles, repoPrefix, runJob, snapshotProject, totalChanged, workspaceView } from './core';
 import { isPlaybookText, lintText } from './lint';
+import { checkEngine, engineAdvice } from './engineCheck';
 import { keyHome } from './hostEnv';
 import { checkConfig, configKind } from './configCheck';
 import { CredentialMeta, emptyInjection, expandKeyPath, injectCredential, resolveKeyFile, validateCombination } from './credentialTypes';
@@ -542,6 +543,13 @@ export async function runPreflight(env: PreflightEnv, cfg: PreflightConfig): Pro
   if (needsEE && !env.engine) {
     add({ name: 'Execution environment', status: 'fail', summary: 'no container engine (podman or docker) found', details: [] });
   } else if (needsEE) {
+    const engine = await checkEngine({ engines: [env.engine!] });
+    if (!engine.ok) {
+      add({ name: 'Execution environment', status: 'fail', summary: engineAdvice(engine), details: engine.detail ? engine.detail.split('\n') : [] });
+      env = { ...env, engine: undefined };
+    }
+  }
+  if (needsEE && env.engine) {
     project = await snapshotProject(env.root, view.source, path.join(env.workDir, 'snapshot'), rev ?? 'HEAD');
   }
   // Each playbook is checked in the EE and with the inventory of every template that runs it.

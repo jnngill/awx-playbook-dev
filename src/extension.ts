@@ -12,6 +12,7 @@ import { TemplateFile } from './templates';
 import { registerTemplates } from './templatesView';
 import { editSurvey } from './surveyUi';
 import { watchConfig } from './watch';
+import { EngineUi } from './engineUi';
 import { PreflightUi } from './preflightUi';
 import { registerTestHosts } from './testHostsUi';
 import { removeTestHostsNow } from './testHosts';
@@ -24,6 +25,11 @@ export function activate(context: vscode.ExtensionContext) {
   const credentials = registerCredentials(context, credStore);
   const notifiers = registerNotifiers(context, notifierStore);
   const jobs = new JobManager(context, credStore, notifierStore);
+  const engine = new EngineUi(context);
+  engine.onDidChange(s => {
+    jobs.engineState = s;
+    jobs.refreshStatus();
+  });
   const templates = registerTemplates(context, jobs);
   const diagnostics = new AwxDiagnostics(context);
   new PreflightUi(context, credStore);
@@ -53,7 +59,10 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.onDidChangeActiveTextEditor(() => jobs.refreshStatus()),
     vscode.workspace.onDidChangeConfiguration(e => e.affectsConfiguration('awxDev') && refreshAll()),
     vscode.commands.registerCommand('awxDev.refreshAll', refreshAll),
-    vscode.commands.registerCommand('awxDev.newProject', newProject),
+    vscode.commands.registerCommand('awxDev.newProject', async () => {
+      await newProject();
+      if (!engine.state) engine.atStart();
+    }),
     vscode.commands.registerCommand('awxDev.editSurvey', (t?: TemplateFile) => editSurvey(t)),
     vscode.commands.registerCommand('awxDev.runPlaybook', (uri?: vscode.Uri) => jobs.launch(uri, false)),
     vscode.commands.registerCommand('awxDev.runPlaybookPrompt', (uri?: vscode.Uri) => jobs.launch(uri, true)),
@@ -140,6 +149,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
   vscode.commands.executeCommand('setContext', 'awxDev.jobRunning', false);
   watchForUpdate(context);
+  engine.atStart(); // in the background: a slow or broken engine must not hold up VS Code
 }
 
 /** A new version of this extension does not run until the window reloads; offer that as soon as one is installed. */

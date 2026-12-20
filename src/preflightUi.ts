@@ -6,7 +6,7 @@ import * as crypto from 'crypto';
 import { CredentialStore } from './credentials';
 import { awxdevPath, ensureDir, getProjectRoot, readText } from './project';
 import { PREFLIGHT_TEMPLATE, PreflightReport, parsePreflightConfig, reportSummary, runPreflight } from './preflight';
-import { defaultImage, detectEngine } from './runner';
+import { defaultImage, detectEngine, requireEngine } from './runner';
 import { execText } from './core';
 import { saveDirtyConfig } from './watch';
 import { blockedInDevContainer } from './devContainer';
@@ -57,7 +57,8 @@ export class PreflightUi {
 
     const cfg = vscode.workspace.getConfiguration('awxDev');
     const image = defaultImage();
-    const engine = await detectEngine();
+    // Without a working engine the report still covers the other checks, and says what is wrong.
+    const engine = (await requireEngine()) ?? (await detectEngine());
     const key = crypto.createHash('sha1').update(root.uri.toString()).digest('hex').slice(0, 12);
     const storage = this.ctx.globalStorageUri.fsPath;
 

@@ -16,6 +16,19 @@ inside a real **execution environment (EE)** container, through **ansible-runner
 code --install-extension awx-playbook-dev-0.1.0.vsix
 ```
 
+### Container engine check
+The first time the extension starts, and every time you open an AWX project, it checks in the background that jobs can run:
+
+1. Podman or Docker is installed and on PATH.
+2. It answers. On Windows and macOS that includes Podman's virtual machine.
+3. A short test container of your execution environment starts, has `ansible-runner`, and can use the job and project folders.
+
+If something is wrong, a message says what, with a button for what can be fixed from VS Code: **Start Podman**, **Set Up Podman** (creates its virtual machine), **Download** (the execution environment), or **Use Docker** if that works instead. The status bar shows the problem until it is solved. Nothing is downloaded without asking; until the execution environment is downloaded, step 3 can't be done and the message says so.
+
+Podman's virtual machine is stopped after every restart of Windows or macOS. **Always Start It** (`awxDev.container.startAutomatically`) starts it when you open an AWX project.
+
+**AWX: Check Container Engine** repeats the check; details are in the "AWX Container Engine" output. Jobs and the preflight also check that the engine answers before they start.
+
 ## Getting started
 
 1. Open your playbook repository (the folder AWX would sync as a project).
@@ -283,6 +296,7 @@ The extension re-reads its files whenever they change: `.awxdev/*`, `collections
 | `awxDev.executionEnvironment.image` | `quay.io/ansible/awx-ee:latest` | Default EE; per project via `execution_environment` in the job template (**AWX: Select Execution Environment**) |
 | `awxDev.executionEnvironment.pull` | `missing` | `missing`, `always`, `never` |
 | `awxDev.container.engine` | `auto` | Prefers podman, then docker |
+| `awxDev.container.startAutomatically` | `false` | Start Podman's virtual machine without asking when an AWX project opens |
 | `awxDev.container.extraArgs` | `[]` | e.g. `["--network=host"]`; rootless podman on Linux: `["--userns=keep-id"]` |
 | `awxDev.container.selinuxRelabel` | `false` | Adds `:Z` to mounts on SELinux hosts |
 | `awxDev.run.hostKeyChecking` | `false` | Controller default is off |

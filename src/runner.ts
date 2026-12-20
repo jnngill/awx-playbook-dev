@@ -21,6 +21,9 @@ import { loadSurvey, promptSurvey } from './surveyUi';
 import { saveDirtyConfig } from './watch';
 import { SurveySpec, redactAnswers } from './survey';
 import { blockedInDevContainer } from './devContainer';
+import { EngineUi, engineCandidates, shortProblem } from './engineUi';
+import { EngineState } from './engineCheck';
+import { defaultImage, effectiveImage } from './image';
 import { TEST_HOSTS_FILE, TestHostPlan, TestHostSession, startTestHosts, testHostPlan, useTestHosts, usersFor, withoutSecrets } from './testHosts';
 
 export interface JobRecord extends JobResult {
@@ -43,10 +46,11 @@ function execText(cmd: string, args: string[], cwd?: string, timeout = 15000): P
   );
 }
 
+export { defaultImage, effectiveImage };
+
 let cachedEngine: string | undefined;
 export async function detectEngine(): Promise<string | undefined> {
-  const setting = vscode.workspace.getConfiguration('awxDev').get<string>('container.engine', 'auto');
-  const candidates = setting === 'auto' ? ['podman', 'docker'] : [setting];
+  const candidates = engineCandidates();
   if (cachedEngine && candidates.includes(cachedEngine)) return cachedEngine;
   for (const c of candidates) {
     try {
@@ -60,29 +64,8 @@ export async function detectEngine(): Promise<string | undefined> {
   return undefined;
 }
 
-export async function requireEngine(): Promise<string | undefined> {
-  const engine = await detectEngine();
-  if (!engine) {
-    const pick = await vscode.window.showErrorMessage(
-      'No container engine found. Install Podman (what AAP uses) or Docker, make sure it is on PATH and running, then try again.',
-      'Get Podman Desktop',
-      'Settings'
-    );
-    if (pick === 'Get Podman Desktop') vscode.env.openExternal(vscode.Uri.parse('https://podman-desktop.io/'));
-    if (pick === 'Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'awxDev.container');
-  }
-  return engine;
-}
-
-export function effectiveImage(root: vscode.WorkspaceFolder, jt?: JobTemplate): string {
-  const t = jt ?? currentTemplate(root).data;
-  return t.execution_environment || defaultImage();
-}
-
-/** EE for job templates that name none. */
-export function defaultImage(): string {
-  return vscode.workspace.getConfiguration('awxDev').get<string>('executionEnvironment.image', 'quay.io/ansible/awx-ee:latest');
-}
+/** The engine, once it really answers. Otherwise says what is wrong and offers to fix it. */
+export const requireEngine = () => EngineUi.require();
 
 function rootKey(root: vscode.WorkspaceFolder) {
   return crypto.createHash('sha1').update(root.uri.toString()).digest('hex').slice(0, 12);
@@ -94,6 +77,8 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
   private running: { proc?: ChildProcess; engine: string; name: string; canceled: boolean } | undefined;
   private status: vscode.StatusBarItem;
   forceRequirementsOnce = false;
+  /** Result of the last container engine check, for the status bar. */
+  engineState: EngineState | undefined;
 
   constructor(
     private ctx: vscode.ExtensionContext,
@@ -107,7 +92,15 @@ export class JobManager implements vscode.TreeDataProvider<JobRecord> {
 
   private showIdleStatus() {
     const root = getProjectRoot();
-    if (!root) return this.status.hide();
+    // The extension is loaded in every window, but only has something to say about Ansible work.
+    const ansible = ['yaml', 'ansible'].includes(vscode.window.activeTextEditor?.document.languageId ?? '');
+    if (!root || (!ansible && !fs.existsSync(awxdevPath(root)))) return this.status.hide();
+    if (this.engineState && !this.engineState.ok) {
+      this.status.text = `$(warning) EE: ${shortProblem(this.engineState)}`;
+      this.status.tooltip = `${this.engineState.message}\nClick to check again`;
+      this.status.command = 'awxDev.checkEngine';
+      return this.status.show();
+    }
     const img = effectiveImage(root);
     this.status.text = `$(package) EE: ${img.split('/').pop()}`;
     this.status.tooltip = `AWX Playbook Dev execution environment\n${img}\nClick to change`;

@@ -2,7 +2,7 @@
   "name": "awx-playbook-dev",
   "displayName": "AWX / AAP Playbook Developer",
   "description": "Develop Ansible playbooks targeted at AWX and Ansible Automation Platform 2.7+: simple inventory, credentials and notifiers, and test runs inside a real execution environment container using ansible-runner, the same way the controller runs jobs.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "local-dev",
   "license": "MIT",
   "engines": {
@@ -25,7 +25,8 @@
     "workspaceContains:**/.awxdev/**",
     "workspaceContains:**/*.yml",
     "workspaceContains:**/*.yaml",
-    "onLanguage:ansible"
+    "onLanguage:ansible",
+    "onStartupFinished"
   ],
   "contributes": {
     "viewsContainers": {
@@ -80,6 +81,11 @@
       }
     ],
     "commands": [
+      {
+        "command": "awxDev.checkEngine",
+        "title": "Check Container Engine",
+        "category": "AWX"
+      },
       {
         "command": "awxDev.newProject",
         "title": "Create AWX Project",
@@ -687,6 +693,11 @@
           "default": "auto",
           "description": "Container engine. 'auto' prefers podman (what AAP uses), then docker."
         },
+        "awxDev.container.startAutomatically": {
+          "type": "boolean",
+          "default": false,
+          "description": "When an AWX project opens and Podman's virtual machine is stopped (Windows and macOS), start it without asking."
+        },
         "awxDev.container.extraArgs": {
           "type": "array",
           "items": {
@@ -778,7 +789,7 @@
   "scripts": {
     "compile": "tsc -p . --noEmit && node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js out-test/test/testHosts.test.js out-test/test/advice.test.js",
+    "test": "node --test out-test/test/core.test.js out-test/test/fixes.test.js out-test/test/keyfile.test.js out-test/test/survey.test.js out-test/test/config.test.js out-test/test/preflight.test.js out-test/test/coverage.test.js out-test/test/devcontainer.test.js out-test/test/templates.test.js out-test/test/testHosts.test.js out-test/test/advice.test.js out-test/test/engine.test.js",
     "pretest": "tsc -p tsconfig.test.json",
     "package": "npm run compile && vsce package --no-dependencies"
   },
